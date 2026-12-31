@@ -490,8 +490,8 @@ pub fn CameraPose.apply_layer_shown(p: CameraPose, mut shown: ui.engine.Shown) {
 /// Transforms encoded `FrameBuffers` in place under camera `p` with zero heap allocations.
 /// Text keeps its exact transformed rect and lets go of the pixel grid by the larger of its own
 /// `loose` and the camera's, so it glides while carried and settles without a pop. A zoom other
-/// than 1 re-quantizes CoreText font sizes to exact sixteenths of a point
-/// (`floor(size_pt * 16 + 0.5)`), which can step glyph advances: never zoom a camera over
+/// than 1 re-quantizes CoreText font sizes to exact sixty-fourths of a point
+/// (`floor(size_pt * 64 + 0.5)`), which can step glyph advances: never zoom a camera over
 /// text; pan at `zoom == 1` and choreograph the layout instead.
 /// The clip table (`fb.clips`) that strokes, triangles and glyphs index rides along, cut to the
 /// viewport (`xform_clip4`); the frame's shader stamps follow through `apply_shaders` and its

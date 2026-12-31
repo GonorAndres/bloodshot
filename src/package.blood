@@ -12,6 +12,7 @@ Package {
         Dep { name: "color" }
         Dep { name: "image" }
         Dep { name: "timeline" }
+        Dep { name: "noise" }
         Dep { name: "materials" }
         Dep { name: "motion" }
         Dep { name: "text.font" }
