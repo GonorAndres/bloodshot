@@ -10,7 +10,7 @@ Score: five lenses 0–5 (Reads, Moves, Costs, Reuses, Owns) from
 
 | id | cell | folder | status | score | date | lesson |
 |---|---|---|---|---|---|---|
-| s4-p1 | Editorial Print × Title sequence | `src/examples/studies/s4_p1/` | in-progress | — | — | — |
+| s4-p1 | Editorial Print × Title sequence | `src/examples/studies/s4_p1/` | done | 4/3/5/4/3 | 2026-12-31 | [lesson](lessons/s4-p1.md) |
 | s1-p2 | Studio Neutral × Ident | `src/examples/studies/s1_p2/` | pending | — | — | — |
 | s11-p8 | Swiss Grid × Data graphic | `src/examples/studies/s11_p8/` | pending | — | — | — |
 
