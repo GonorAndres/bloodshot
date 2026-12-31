@@ -164,18 +164,52 @@ priv fn proj_fl_embedded(table: [u8]) -> str fails { ProjError } {
     names[0].clone()
 }
 
+/// Reads a collection member's directory via `sfnt_read_tables` when `numFonts` exceeds
+/// `text.font.MAX_COLLECTION_FACES` (257..=4096), since `Face.from_bytes` caps collections at 256.
+priv fn proj_fl_tables_at(data: [u8], off: u64) -> ProjFlTables fails { ProjError } {
+    if !sfnt_is_face_magic(data, off) { fail proj_fl_err("invalid font collection member") }
+    let recs = try { sfnt_read_tables(data, off)? } catch {
+        Error { detail, .. } => if detail.starts_with("truncated") {
+            fail proj_fl_err("truncated font table directory")
+        } else {
+            fail proj_fl_err("invalid font table directory")
+        },
+    }
+    let fvar_tag = sfnt_tag_u32('f', 'v', 'a', 'r')
+    let cmap_tag = sfnt_tag_u32('c', 'm', 'a', 'p')
+    let name_tag = sfnt_tag_u32('n', 'a', 'm', 'e')
+    let has_fvar = false
+    let has_cmap = false
+    let name: Vec<u8> = []
+    for i in 0..recs.len() {
+        let r = recs[i]
+        if r.tag == fvar_tag { has_fvar = true }
+        if r.tag == cmap_tag && r.length > 0 { has_cmap = true }
+        if r.tag == name_tag && r.length > 0 { name = data[r.offset..r.offset + r.length].to_vec() }
+    }
+    ProjFlTables { has_fvar, has_cmap, name }
+}
+
 priv fn proj_fl_member_tables(data: [u8], name: str) -> ProjFlTables fails { ProjError } {
     if !font_collection_is_ttcf(data) { fail proj_fl_err("invalid font collection header") }
-    let count = try { text.font.collection_count(data)? } catch {
+    let count = try { sfnt_collection_count(data)? } catch {
         e => if e.kind is .InvalidMagic || (e.kind is .InvalidTable && e.at == 4u64) {
             fail proj_fl_err("invalid font collection header")
         } else {
             fail proj_fl_err("invalid font collection directory")
         },
     }
+    let large = count > text.font.MAX_COLLECTION_FACES
+    let header = 12u64 + 4u64 * count.to_u64() + (if sfnt_be_u16(data, 4) == 2u16 { 12u64 } else { 0u64 })
     let found: Option<ProjFlTables> = .None
     for i in 0..count {
-        let tables = proj_fl_tables(data, i, true)?
+        let tables = if large {
+            let off = sfnt_be_u32(data, 12u64 + 4u64 * i.to_u64()).to_u64()
+            if off < header { fail proj_fl_err("invalid font collection offset") }
+            proj_fl_tables_at(data, off)?
+        } else {
+            proj_fl_tables(data, i, true)?
+        }
         if !tables.name.is_empty() && proj_fl_has_name(tables.name.view_of(), name) {
             if found is .Some(_) {
                 fail proj_fl_err("ambiguous PostScript name ${proj_fl_repr(name)} in collection")

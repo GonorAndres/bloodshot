@@ -6,56 +6,12 @@
 /// and `image flash-limit` layout preservation) or empty `0`-width/`0`-height buffers.
 namespace bloodshot.measure
 
-priv const PNG_DEFLATE_LEVEL: u8 = 6u8
-priv const PNG_MAX_RAW_BYTES: u64 = 268_435_456u64
-
-priv fn push_chunk(mut out: Vec<u8>, tag: [u8; 4], payload: [u8]) {
-    out.push_u32_be(payload.len().to_u32())
-    out.push_bytes(tag)
-    out.push_bytes(payload)
-    let crc = std.hash.crc32_from(std.hash.crc32_from(0u32, tag), payload)
-    out.push_u32_be(crc)
-}
-
-/// Minimal Sub-filtered (type 1) PNG encoder used when `color_type` must be forced (opaque RGBA8)
-/// or when dimensions are zero / exceed `image.MAX_RASTER_PIXELS`.
 priv fn encode_png_forced(w: u32, h: u32, pixels: [u8], bpp: u64, color_type: u8) -> Vec<u8> {
-    let row_bytes = w.to_u64() * bpp
-    let rows = h.to_u64()
-    let filtered: Vec<u8> = Vec.with_capacity(rows * (row_bytes + 1u64))
-    let pix_len = pixels.len()
-    for y in 0..rows {
-        let start = y * row_bytes
-        filtered.push(if row_bytes == 0u64 { 0u8 } else { 1u8 })
-        for i in 0..row_bytes {
-            let p = start + i
-            let cur = if p < pix_len { pixels[p] } else { 0u8 }
-            let left = if i >= bpp && p - bpp < pix_len { pixels[p - bpp] } else { 0u8 }
-            filtered.push(cur.wrapping_sub(left))
-        }
-    }
-    let z = std.compress.deflate.deflate_zlib_level(filtered.view_of(), PNG_DEFLATE_LEVEL)
-    let out: Vec<u8> = Vec.with_capacity(8u64 + 25u64 + 12u64 + z.len() + 12u64)
-    out.push_bytes(b"\x89PNG\r\n\x1a\n")
-    let ihdr: [u8; 13] = [0u8; 13]
-    std.bytes.store_u32_be_slice(mut ihdr, 0, w)
-    std.bytes.store_u32_be_slice(mut ihdr, 4, h)
-    ihdr[8] = 8u8
-    ihdr[9] = color_type
-    push_chunk(mut out, b"IHDR", ihdr)
-    push_chunk(mut out, b"IDAT", z.view_of())
-    let empty: [u8; 0] = []
-    push_chunk(mut out, b"IEND", empty)
-    out
+    bloodshot.encode_png_sub_fallback(w, h, pixels, bpp, color_type)
 }
 
 priv fn fits_pkg_image(w: u32, h: u32, bpp: u64) -> bool {
-    if w == 0u32 || h == 0u32 { return false }
-    let wu = w.to_u64()
-    let hu = h.to_u64()
-    if hu > image.MAX_RASTER_PIXELS / wu { return false }
-    let stride = 1u64 + wu * bpp
-    hu <= PNG_MAX_RAW_BYTES / stride
+    bloodshot.fits_pkg_image_png(w, h, bpp)
 }
 
 /// Encodes tightly packed RGB8 pixels (`w * h * 3` bytes) as a compressed lossless PNG
@@ -176,6 +132,13 @@ test "measure_png: CRC-32, signature, chunks, and lossless compressed DEFLATE ro
     let empty_px: [u8; 0] = []
     check_empty_png_zlib(encode_png_rgb(4u32, 0u32, empty_px).view_of(), 0u32)?
     check_empty_png_zlib(encode_png_rgb(0u32, 3u32, empty_px).view_of(), 3u32)?
+
+    // 256 MiB filtered-scanline boundary: 8192x8192 RGBA8 needs +8192 filter bytes and routes
+    // to the shared Sub-filtered fallback, while 8192x8191 RGBA8 and 8192x8192 RGB8 fit pkg/image.
+    assert !fits_pkg_image(0u32, 1u32, 3u64)
+    assert !fits_pkg_image(8192u32, 8192u32, 4u64)
+    assert fits_pkg_image(8192u32, 8191u32, 4u64)
+    assert fits_pkg_image(8192u32, 8192u32, 3u64)
 }
 
 test "measure_png: pkg/image preserves straight-alpha RGB at alpha == 0 (8-bit and 16-bit)" {

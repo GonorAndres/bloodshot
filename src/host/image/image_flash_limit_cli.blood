@@ -129,7 +129,13 @@ priv fn cli_1122_write_png16(
                 if has_alpha { samples.push(rgba16[o + 3u64]) }
             }
             let color: image.ColorType = if has_alpha { .GrayAlpha } else { .Gray }
-            let bytes = encode_png16_image(width, height, color, move samples)?
+            let src16 = image.Image16 { width, height, color, samples: move samples }
+            let bytes = try { image.png_encode_16(src16)? } catch {
+                image.Error.PixelLimit { .. } =>
+                    fail err(ErrorKind.Io, "16-bit PNG exceeds 256 MiB raster limit (${width}x${height})"),
+                image.Error.Malformed | image.Error.Unsupported =>
+                    fail err(ErrorKind.Io, "16-bit PNG encode failed (${width}x${height})"),
+            }
             write_staged_png_bytes(bytes, out_path)?
             return
         }
