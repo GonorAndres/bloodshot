@@ -23,15 +23,17 @@ static V dust(const World *w,V p,V n,float thick,float time,float a,float b) {
     const Object *o=w->objects+w->lights[j];
     const Material *m=&o->m;
     if (m->lamp.x<=0 || m->finish.w==4 || m->finish.w==6) continue;
-    V at=m->origin.xyz+(a-.5f)*m->x.xyz+(b-.5f)*m->y.xyz;
+    bool point=m->finish.w==8;
+    V at=point ? m->origin.xyz : m->origin.xyz+(a-.5f)*m->x.xyz+(b-.5f)*m->y.xyz;
     V start=dot(at-p,n)>0 ? offset(p,n) : offset(p-thick*n,-n);
     V delta=at-start;
-    float length=norm(delta);
-    if (length<=1.e-6f) continue;
+    float d2=dot(delta,delta);
+    if (d2<=1.e-12f) continue;
+    float length=sqrtf(d2);
     V d=delta/length;
-    float omega=lo(TAU,fabsf(dot(m->z.xyz,d))*o->area/sq(length));
-    V light=pt_emitted(w,o,at,-d);
-    if (peak(light)>0) sum+=pt_visibility_from(w,start,d,length,time,0,pt_lamp_ignore(m))*light*(omega*m->lamp.x);
+    V flux=point ? pt_point_flux(w->maps,m,-d,d2)
+                 : pt_emitted(w,o,at,-d)*lo(TAU,fabsf(dot(m->z.xyz,d))*o->area/d2);
+    if (peak(flux)>0) sum+=pt_visibility_from(w,start,d,length,time,0,pt_lamp_ignore(m))*flux*m->lamp.x;
   }
   return sum*(.25f/PI);
 }
@@ -63,7 +65,7 @@ static bool pane_light(const World *w,V p,V d,float time,float pitch,float walke
   Hit h=pt_hit(w,r,time,Indirect,0,FLT_MAX);
   if (found(h) && w->fog0.x>0.f) return false;
   if (!terminal(w,r,h,time,true,pitch*(walked+h.t),value,NULL,rgb(0))) return false;
-  if (haze(w->c)) *value*=pt_air(w->c,p,d,h.t,hash32(time*16777216));
+  if (haze(w->c)) *value*=pt_air_world(w,p,d,h.t,hash32(time*16777216));
   return true;
 }
 static V ripple(const Material *m,V incident,V normal,float a,float b) {
@@ -108,6 +110,7 @@ Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float p
     if (!entry) *weight*=exp3(-m->medium.xyz*h.t);
     float choose=draw(n,k),leg=m->cone.x/hi(1.e-6f,ct);
     V rear=p+leg*through,back=rear+leg*reflect(through,normal);
+    bool outside=false;
     if (entry && m->cone.y>0 && on_face(o,rear) && on_face(o,back)) {
       if (m->cone.z>0) mirror=ripple(m,d,normal,draw(n,k+3),draw(n,k+4));
       V beer=exp3(-m->medium.xyz*leg);
@@ -127,10 +130,12 @@ Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float p
         *r=(Ray){offset(second ? back : p,normal),mirror};
         if (second) walked+=2*leg*inv;
         *mask=Indirect; *pdf=0;
+        outside=true;
       } else if (pick<a+b+c || !t) {
         *weight*=pass*(total/hi(c,1.e-20f));
         r->o=offset(rear,-normal);
         walked+=leg*inv;
+        outside=true;
       } else {
         *weight*=tail*(total/t);
         *r=(Ray){offset(back,-normal),through};
@@ -143,6 +148,7 @@ Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float p
       *r=(Ray){offset(p,turn ? normal : -normal),unit(turn ? mirror : through)};
       if (turn) *mask=Indirect;
       *pdf=0;
+      outside=turn==entry;
     }
     h=pt_hit(w,*r,time,*mask,0,FLT_MAX);
     if (w->fire) {
@@ -150,8 +156,8 @@ Hit pt_panes(const World *w,Hit h,Ray *r,float time,Net n,unsigned depth,float p
       pt_flame(w,*r,h.t,time,draw(n,k+5),*pdf ? share : rgb(1),weight,sum);
       if (eye_vol && *mask==Primary) *eye_vol+=*sum-before;
     }
-    if (haze(w->c) && dot(r->d,normal)*(entry ? 1 : -1)>0)
-      *weight*=pt_air(w->c,r->o,r->d,h.t,hash32(n.seed+k+n.sample*53));
+    if (haze(w->c) && exterior && outside)
+      *weight*=pt_air_world(w,r->o,r->d,h.t,hash32(n.seed+k+n.sample*53));
   }
   if (found(h)) {
     if (w->objects[h.id].m.finish.w==-4) { *weight=rgb(0); return miss(FLT_MAX); }
@@ -181,7 +187,7 @@ bool pt_glint(const World *w,Ray r,float time,Net n,unsigned depth,uint32_t mask
   PtLightGroups gl;
   if (lg) memset(&gl,0,sizeof gl);
   if (!terminal(w,r,h,time,sky,width+pitch*h.t,value,lg ? &gl : NULL,rgb(1))) return false;
-  if (haze(w->c)) cover*=pt_air(w->c,start.o,start.d,reach,hash32(n.seed+n.sample*53+(depth+1)*BounceDims));
+  if (haze(w->c)) cover*=pt_air_world(w,start.o,start.d,reach,hash32(n.seed+n.sample*53+(depth+1)*BounceDims));
   *value*=cover;
   if (lg) {
     V sc=lg_scale*cover;

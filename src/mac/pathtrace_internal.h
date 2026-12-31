@@ -14,6 +14,23 @@ enum {
     BsMaxHistory = BS_CAM_MAX_HISTORY
 };
 typedef id<MTLAccelerationStructure> BsAccel;
+// Unpacked BS_PLUME_EXT (-4) payload shared by BsFireBox, BsAetherUni, and
+// BsPlumeGpuDesc. Mirrors MSL PlumeExt (176 bytes, 16-byte aligned).
+typedef struct {
+    simd_float4 meta;   // has_ext (0/1), version (0 or BS_PLUME_EXT_VERSION), host rest_period ticks (0 = 144), 0
+    simd_float4 shape0; // source_noise, puff_freq_hz, premix, buoyancy
+    simd_float4 shape1; // smoke_weight, dissipation, evaporation, disturbance
+    simd_float4 shape2; // shredding, vorticity, baroclinic, flame_lifespan_s
+    simd_float4 shape3; // cooling_rate, rad_cooling, soot_yield, curl_scale
+    simd_float4 shape4; // rest_period_s, cold_buoyancy, 0, 0
+    simd_float4 look0;  // detail (0..4), detail_amp, detail_scale, strain_max
+    simd_float4 look1;  // density_toe, density_ceil, density_gamma, shadow_density
+    simd_float4 look2;  // anisotropy_back, back_weight, multi_scatter, emit_toe
+    simd_float4 look3;  // emit_ceil, emit_gamma, soot_mask_fire, fire_scatter_scale
+    simd_float4 look4;  // fire_scatter_tightness, light_scale, core_weight, soot_alpha
+} BsPlumeExt;
+static_assert(sizeof(BsPlumeExt) == 176 && alignof(BsPlumeExt) == 16,
+              "BsPlumeExt must match MSL PlumeExt");
 typedef struct {
     simd_float4 mode;    // render_mode, solver_flags, max_bounces, majorant_max
     simd_float4 albedo;  // spectral omega0 rgb, hg anisotropy g
@@ -28,8 +45,9 @@ typedef struct {
     simd_float4 pt1Flux; // secondary point/fire light flux rgb, pad
     simd_float4 micro;   // shutter ticks (open/close), rest radius (0 disables), Worley offset
     simd_float4 excl[BS_EXCLUDE_BOX_MAX * 4]; // 16 OBBs: 3 inv-rot rows (xyz, -dot(r,c)), (half_xyz, feather)
+    BsPlumeExt ext;      // unpacked BS_PLUME_EXT (defaults with meta.x == 0 when absent)
 } BsAetherUni;
-static_assert(sizeof(BsAetherUni) == 1216 && sizeof(BsAetherUni) < 4096,
+static_assert(sizeof(BsAetherUni) == 1392 && sizeof(BsAetherUni) < 4096,
               "BsAetherUni must match both Metal libraries");
 
 // Per-plume GPU descriptor bound via MapBank when a frame contains 2..BS_PLUME_MAX plumes.
@@ -40,12 +58,18 @@ enum {
     BsPlumeTexSootDir = 2,
     BsPlumeTexMaj = 3,
     BsPlumeTexR5Ord = 4,
-    BsPlumeTexPerSlot = 5,
+    // ae36 (rmode 2) and R5 (rmode 5) are mutually exclusive, so Ao aliases R5Ord.
+    BsPlumeTexAe36Ao = 4,
+    BsPlumeTexAe36Bo = 5,
+    BsPlumeTexAe36Ac = 6,
+    BsPlumeTexAe36Bc = 7,
+    BsPlumeTexPerSlot = 8,
     BsPlumeFlagSootDir = 1u << 0,
     BsPlumeFlagMaj = 1u << 1,
     BsPlumeFlagR5Ord = 1u << 2,
     BsPlumeFlagR5Lut = 1u << 3,
     BsPlumeFlagEmbers = 1u << 4,
+    BsPlumeFlagAe36 = 1u << 5,
 };
 typedef struct {
     simd_float4 center;   // world box center xyz, 1
@@ -64,14 +88,16 @@ typedef struct {
     simd_uint4 meta;      // x = texFlags, y = emberOffset (CoalLight), z = emberCount, w = pad
     simd_float4 activeCenter; // conservative nonempty AABB center xyz, 1 if nonempty else 0
     simd_float4 activeExtent; // conservative nonempty AABB half-size xyz, 0
+    simd_float4 micro;        // shutter ticks (open/close), rest radius (0 disables), Worley offset
+    BsPlumeExt ext;           // unpacked BS_PLUME_EXT (defaults with meta.x == 0 when absent)
 } BsPlumeGpuDesc;
-static_assert(sizeof(BsPlumeGpuDesc) == 256 && alignof(BsPlumeGpuDesc) == 16,
+static_assert(sizeof(BsPlumeGpuDesc) == 448 && alignof(BsPlumeGpuDesc) == 16,
               "BsPlumeGpuDesc must match MSL PlumeGpuDesc");
 typedef struct {
     simd_uint4 header;    // x = count (0..16), y = emitCount, z = pad, w = pad
     BsPlumeGpuDesc slot[BS_PLUME_MAX];
 } BsPlumeTable;
-static_assert(sizeof(BsPlumeTable) == 16 + BS_PLUME_MAX * 256,
+static_assert(sizeof(BsPlumeTable) == 16 + BS_PLUME_MAX * 448,
               "BsPlumeTable must match MSL PlumeTable");
 
 // One bit per field in a ray's intersection mask. Matches CryoSet in Metal.
@@ -111,7 +137,7 @@ typedef struct {
     simd_float4 fog3;    // sky_distance_m, sky_blend, variation, frequency
     simd_float4 fog4;    // time_s, loop_hz, 0, 0
     simd_float4 air0;    // lobe_g, lobe_weight, height_falloff, base_y
-    simd_float4 air1;    // loop_hz, firefly_limit (0 = off), 0, 0
+    simd_float4 air1;    // loop_hz, firefly_limit (0 = off), tri_behind_bound (0 = always), 0
 } BsTraceExtra;
 static_assert(sizeof(BsTraceExtra) == 128, "TraceExtra ABI");
 
@@ -124,6 +150,7 @@ typedef struct {
     BsAetherUni aether;
     uint32_t plumeCount;
     BsAccel plumeWalls;
+    BsAccel staticTree, movingTree; // transient split TLAS for rigid-motion surface trace_paths
     BsCryoSet cryo;
     id<MTLBuffer> embers, burnVertices, groomIndices;
     NSArray<BsAccel> *burnMeshes;
@@ -138,7 +165,8 @@ typedef struct {
     bool viewerBatch, viewerDraft, viewerIds;
     bool deforming, hasGroom;
     uint64_t groomStaticToken;
-    bool hasTies, studioMIS, planarLightsOnly;
+    NSUInteger movingGroomIndexBytes;
+    bool hasTies, studioMIS, planarLightsOnly, hasWideTri;
     unsigned aovMask;
     uint32_t postHalo; // extra border px for downstream bloom/halation/CA/optics when cropping
     float coverageFilter;
@@ -177,7 +205,7 @@ typedef struct {
     simd_float4 fuzz, surface, aux_maps, spec_tint;
     simd_float4 nx, ny, nz;  // inverse transpose; w = area, light selection PDF, CDF
     simd_uint4 span;
-    simd_uint4 label;        // stable draw ordinal, material fingerprint
+    simd_uint4 label;        // draw ordinal, material ID, then studio links or panel bounds
 } BsObject;
 static_assert(sizeof(BsObject) == BsInstanceFloats * sizeof(float) + 80 && sizeof(BsObject) == 496);
 
@@ -392,10 +420,12 @@ bool bs_trace_render_merge(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex 
 bool bs_trace_render_history(id<MTLCommandBuffer> cb, BsTrace *frame, BsSharedTex *plate,
                              uint32_t w, uint32_t h, char *err, size_t cap);
 bool bs_trace_dome(BsTrace *frame, const uint32_t *map, char *err, size_t cap);
-enum { BsStatic, BsRigid, BsDeform, BsTraversalCount };
+// Independent bits: a deforming BLAS does not require transform keys.
+enum { BsStatic = 0, BsRigid = 1, BsDeform = 2, BsTraversalCount = 4 };
 static inline unsigned bs_traversal(const BsTrace *f) {
-    return f->deforming ? BsDeform : (f->transforms ? BsRigid : BsStatic);
+    return (f->transforms ? BsRigid : 0) | (f->deforming ? BsDeform : 0);
 }
+NSString *bs_trace_traversal_msl(unsigned motion);
 bool bs_trace_studio(BsTrace *frame,const float *v,const uint32_t *ix,float power);
 NSString *bs_trace_panel_msl(void);
 NSString *bs_trace_msl(unsigned motion);
@@ -415,6 +445,8 @@ NSString *bs_trace_pyro(void);
 NSString *bs_trace_aether(void);
 NSString *bs_trace_cryo(void);
 bool bs_cryo_validate(const BsObject *o, char *why, size_t cap);
+BsPlumeExt bs_plume_ext_default(void);
+bool bs_plume_ext_validate(const BsObject *o, BsPlumeExt *out, char *why, size_t cap);
 bool bs_cryo_add(BsCryoSet *set, const BsObject *o, NSUInteger index, char *err, size_t cap);
 BsAccel bs_trace_build(id<MTLCommandBuffer> cb,MTLAccelerationStructureDescriptor *desc,
                        char *err,size_t cap);
@@ -422,7 +454,8 @@ void bs_trace_accel_wait(id<MTLCommandBuffer> cb, id<MTLComputeCommandEncoder> c
 typedef struct {
     simd_float3 bmin, bmax, normal;
     float offset;
-    bool selfTies, isFlat;
+    float maxTriAspect; // max(longest_edge^2 / (2 * area)) across poses; <= 0 = unscanned
+    bool selfTies, isFlat, staticPair;
 } BsMeshMeta;
 BsMeshMeta bs_trace_mesh_meta(const float *v, NSUInteger n, const uint32_t *idx, NSUInteger count, bool pair);
 bool bs_trace_has_ties(const BsMeshMeta *meta, NSUInteger meshCount, const BsObject *objects, NSUInteger count);
@@ -435,6 +468,11 @@ BsAccel bs_trace_blas_into(id<MTLCommandBuffer> cb, id<MTLBuffer> vb, NSUInteger
                            MTLAccelerationStructureUsage usage, BsAccel srcRefit,
                            BsAccel __strong *dstSlot, NSUInteger *outBytes, bool *outRefitted,
                            char *err, size_t cap);
+BsAccel bs_trace_blas_into_scratch(id<MTLCommandBuffer> cb, id<MTLBuffer> vb, NSUInteger offset, NSUInteger n,
+                                   id<MTLBuffer> ib, NSUInteger off, NSUInteger count, bool pair,
+                                   MTLAccelerationStructureUsage usage, BsAccel srcRefit,
+                                   BsAccel __strong *dstSlot, id<MTLBuffer> __strong *scratchSlot,
+                                   NSUInteger *outBytes, bool *outRefitted, char *err, size_t cap);
 void bs_trace_dyn_stats(uint64_t *slots, uint64_t *bytes, uint64_t *refits, uint64_t *rebuilds);
 // The bank contains at most UINT32_MAX floats, eight per vertex. Paint
 // follows the pose(s). A guide tape is mutually exclusive with both.
@@ -445,7 +483,9 @@ static inline NSUInteger bs_span_vertices(uint32_t tag) {
 bool bs_groom_check(const float *tape,NSUInteger words,NSUInteger guides);
 bool bs_groom_is_static(const float *tape,NSUInteger words,NSUInteger guides);
 void bs_groom_forget(void);
+void bs_groom_forget_static(void);
 void bs_groom_stats(uint64_t *staticBuilds, uint64_t *cacheHits, uint64_t *motionBuilds);
+void bs_groom_motion_stats(uint64_t *refits, uint64_t *slotBytes);
 void bs_trace_tlas_stats(uint64_t *builds, uint64_t *hits);
 bool bs_groom_expand(id<MTLCommandBuffer> cb,BsTrace *frame,id<MTLBuffer> vb,id<MTLBuffer> ib,
                      NSArray<BsAccel> *meshes,char *err,size_t cap);
@@ -498,6 +538,7 @@ void bs_maps_set_mat_ext(id<MTLBuffer> buf);
 void bs_maps_set_mediums(id<MTLBuffer> buf);
 // True when the bound mediums buffer holds any ior == 1 instance.
 bool bs_maps_has_null_mediums(void);
+enum { BsSmallLightPickMax = 16, BsPanelLoopMax = 8 };
 void bs_maps_set_light_tree(id<MTLBuffer> buf);
 bool bs_trace_light_tree_prepare(BsTrace *frame, uint32_t lights, bool hasPower, char *err, size_t cap);
 // Mean linear red-channel transmittance of a Spot3D gobo binding (defined in pathtrace_light_mac.m).
@@ -521,6 +562,12 @@ NSString *bs_trace_subsurface(void);
 NSString *bs_trace_light(void);
 NSString *bs_trace_corona(void);
 NSString *bs_trace_resolve(void);
+static inline bool bs_trace_has_dof(const BsTrace *f) {
+    if (!f) return false;
+    const float *c = f->camera;
+    return c[BS_CAM_LENS_RADIUS] > 0.0f ||
+           (c[BS_CAM_CLOSE_TAN_HALF_FOV] > 0.0f && c[BS_CAM_CLOSE_LENS_RADIUS] > 0.0f);
+}
 // Same as bs_trace_oidn, with an explicit caller gate for the primary-emitter bypass
 // (cleared when min spp < 2, where average() always reports zero sample variance).
 id<MTLCommandBuffer> bs_trace_oidn_frame(id<MTLCommandBuffer> cb, id<MTLTexture> diff,
@@ -579,7 +626,9 @@ __attribute__((visibility("hidden")))
 @property(nonatomic, weak) id<MTLBuffer> sphereIftHeader;
 @property(nonatomic) BOOL surfaceOnly;
 @property(nonatomic) BOOL flatLoop;
+@property(nonatomic) BOOL splitTlas;
 @end
+bool bs_trace_wants_split_tlas(const BsTrace *frame);
 BsTraceProgram *bs_trace_pipeline(const BsTrace *frame, char *err, size_t cap);
 NSString *bs_trace_spheres_msl(void);
 NSString *bs_trace_spheres_surface_msl(void);

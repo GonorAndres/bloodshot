@@ -69,6 +69,81 @@ static bool looks_like_isobmff(const char *path) {
     return false;
 }
 
+typedef enum { BsSoundNone, BsSoundFound, BsSoundInconclusive } BsSoundScan;
+
+static uint32_t read_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static uint64_t read_be64(const uint8_t *p) {
+    return ((uint64_t)read_be32(p) << 32) | (uint64_t)read_be32(p + 4);
+}
+
+static bool read_at(FILE *fp, uint64_t off, uint8_t *buf, size_t n) {
+    return off <= (uint64_t)INT64_MAX && fseeko(fp, (off_t)off, SEEK_SET) == 0 &&
+           fread(buf, 1, n, fp) == n;
+}
+
+// Scan moov/trak/mdia/hdlr for a "soun" handler so audio tracks omitted by
+// AVURLAsset (such as MP3/MP2 in MP4 mp4a+esds) are rejected instead of
+// treated as silent. Unrelated boxes (such as mdat) are skipped by seeking,
+// and depth 0 stops once moov finishes cleanly so trailing moof/mdat or free
+// boxes cannot exhaust the budget.
+static BsSoundScan scan_isobmff_sound(FILE *fp, uint64_t off, uint64_t end,
+                                      uint32_t depth, uint32_t *budget) {
+    static const char *const want[4] = {"moov", "trak", "mdia", "hdlr"};
+    if (depth >= 4) return BsSoundInconclusive;
+    BsSoundScan result = BsSoundNone;
+    while (off < end) {
+        uint64_t rem = end - off;
+        if (*budget == 0 || rem < 8) return BsSoundInconclusive;
+        --(*budget);
+        uint8_t hdr[16];
+        if (!read_at(fp, off, hdr, 8)) return BsSoundInconclusive;
+        uint32_t size32 = read_be32(hdr);
+        uint64_t hdr_len = 8, box_size = size32;
+        if (size32 == 1) {
+            if (rem < 16 || !read_at(fp, off + 8, hdr + 8, 8)) return BsSoundInconclusive;
+            hdr_len = 16;
+            box_size = read_be64(hdr + 8);
+        } else if (size32 == 0) {
+            box_size = rem;
+        }
+        if (box_size < hdr_len || box_size > rem) return BsSoundInconclusive;
+        if (memcmp(hdr + 4, want[depth], 4) == 0) {
+            uint64_t body = off + hdr_len, body_len = box_size - hdr_len;
+            if (depth == 3) {
+                uint8_t handler[4];
+                if (body_len < 12 || !read_at(fp, body + 8, handler, 4)) return BsSoundInconclusive;
+                if (memcmp(handler, "soun", 4) == 0) return BsSoundFound;
+            } else {
+                BsSoundScan sub = scan_isobmff_sound(fp, body, off + box_size, depth + 1, budget);
+                if (sub == BsSoundFound) return BsSoundFound;
+                if (sub == BsSoundInconclusive) result = BsSoundInconclusive;
+                else if (depth == 0 && result == BsSoundNone) return BsSoundNone;
+            }
+        } else if (depth == 1 && memcmp(hdr + 4, "cmov", 4) == 0) {
+            result = BsSoundInconclusive;
+        }
+        off += box_size;
+    }
+    return depth == 0 ? BsSoundInconclusive : result;
+}
+
+static BsSoundScan isobmff_sound_track(const char *path) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return BsSoundInconclusive;
+    BsSoundScan res = BsSoundInconclusive;
+    if (fseeko(fp, 0, SEEK_END) == 0) {
+        off_t len = ftello(fp);
+        uint32_t budget = 4096;
+        if (len > 0) res = scan_isobmff_sound(fp, 0, (uint64_t)len, 0, &budget);
+    }
+    fclose(fp);
+    return res;
+}
+
 static bool time_to_ticks_exact(CMTime t, int32_t scale, int64_t *out) {
     if (!CMTIME_IS_NUMERIC(t) || t.timescale <= 0 || scale <= 0) return false;
     __int128 num = (__int128)t.value * (__int128)scale;
@@ -168,6 +243,34 @@ static bool load_first_track(AVURLAsset *asset, AVMediaType type, AVAssetTrack *
     return true;
 }
 
+static bool times_equal(CMTime a, CMTime b) {
+    if (!CMTIME_IS_NUMERIC(a) || !CMTIME_IS_NUMERIC(b) ||
+        a.timescale <= 0 || b.timescale <= 0) {
+        return false;
+    }
+    return (__int128)a.value * (__int128)b.timescale ==
+           (__int128)b.value * (__int128)a.timescale;
+}
+
+// Accept an edit/track duration that matches media_dur/clock exactly, or
+// differs by strictly less than one tick of edit_dur's own (mvhd) timescale
+// when one tick is at most half a frame (so rounding cannot mask a +/-1 frame
+// trim). MP4 muxers store elst segment durations in mvhd ticks (e.g. 1000 Hz),
+// rounding 36036/30000 s (1.2012 s) to 1202/1000 s.
+static bool edit_matches_media_duration(CMTime edit_dur, int64_t media_dur,
+                                        int64_t step, int32_t clock) {
+    if (!CMTIME_IS_NUMERIC(edit_dur) || edit_dur.timescale <= 0 || edit_dur.value <= 0 ||
+        media_dur <= 0 || step <= 0 || clock <= 0) {
+        return false;
+    }
+    __int128 lhs = (__int128)edit_dur.value * (__int128)clock;
+    __int128 rhs = (__int128)media_dur * (__int128)edit_dur.timescale;
+    __int128 diff = lhs >= rhs ? lhs - rhs : rhs - lhs;
+    if (diff == 0) return true;
+    return diff < (__int128)clock &&
+           (__int128)2 * (__int128)clock <= (__int128)step * (__int128)edit_dur.timescale;
+}
+
 static bool load_video_timing(BsFramesMovie *m) {
     AVAssetTrack *v = m->video;
     if (!v.canProvideSampleCursors) return false;
@@ -188,33 +291,61 @@ static bool load_video_timing(BsFramesMovie *m) {
     }
 
     int64_t origin = 0;
-    int64_t duration = 0;
     int64_t src_start = 0;
+    CMTime edit_dur = kCMTimeInvalid;
     if (active) {
-        int64_t src_dur = 0;
         if (!time_to_ticks_exact(active.timeMapping.target.start, clock, &origin) ||
-            !time_to_ticks_exact(active.timeMapping.target.duration, clock, &duration) ||
             !time_to_ticks_exact(active.timeMapping.source.start, clock, &src_start) ||
-            !time_to_ticks_exact(active.timeMapping.source.duration, clock, &src_dur) ||
-            src_dur != duration) {
+            !times_equal(active.timeMapping.source.duration, active.timeMapping.target.duration)) {
             return false;
         }
+        edit_dur = active.timeMapping.target.duration;
     } else {
-        if (!time_to_ticks_exact(v.timeRange.start, clock, &origin) ||
-            !time_to_ticks_exact(v.timeRange.duration, clock, &duration)) {
+        if (!time_to_ticks_exact(v.timeRange.start, clock, &origin)) {
             return false;
         }
+        edit_dur = v.timeRange.duration;
     }
 
+    // Derive exact step and media duration from the sample table on the track's
+    // own media clock rather than the mvhd-rounded edit duration.
     AVSampleCursor *cursor = [v makeSampleCursorAtFirstSampleInDecodeOrder];
     if (!cursor) return false;
+    int64_t first_dts = 0;
+    int64_t step = 0;
+    if (!time_to_ticks_exact(cursor.decodeTimeStamp, clock, &first_dts) ||
+        !time_to_ticks_exact(cursor.currentSampleDuration, clock, &step) ||
+        step <= 0) {
+        return false;
+    }
     int64_t stepped = [cursor stepInDecodeOrderByCount:(int64_t)FRAMES_MAX_COUNT];
     if (stepped < 0 || stepped >= (int64_t)FRAMES_MAX_COUNT) return false;
     uint64_t count = (uint64_t)stepped + 1u;
 
+    int64_t last_dts = 0;
+    int64_t last_dur = 0;
+    if (!time_to_ticks_exact(cursor.decodeTimeStamp, clock, &last_dts) ||
+        !time_to_ticks_exact(cursor.currentSampleDuration, clock, &last_dur) ||
+        last_dur != step) {
+        return false;
+    }
+    __int128 expected_dur = (__int128)count * (__int128)step;
+    __int128 sample_span = (__int128)last_dts - (__int128)first_dts + (__int128)last_dur;
     if (origin < 0 || origin > FRAMES_MAX_TICKS ||
-        duration <= 0 || duration > FRAMES_MAX_TICKS ||
-        duration % (int64_t)count != 0) {
+        src_start < -FRAMES_MAX_TICKS || src_start > FRAMES_MAX_TICKS ||
+        expected_dur <= 0 || expected_dur > FRAMES_MAX_TICKS ||
+        sample_span != expected_dur) {
+        return false;
+    }
+    CMTime min_fd = v.minFrameDuration;
+    if (CMTIME_IS_NUMERIC(min_fd)) {
+        int64_t min_step = 0;
+        if (!time_to_ticks_exact(min_fd, clock, &min_step) || min_step != step) {
+            return false;
+        }
+    }
+    int64_t duration = (int64_t)expected_dur;
+    if (!edit_matches_media_duration(edit_dur, duration, step, clock)) {
         return false;
     }
 
@@ -222,7 +353,7 @@ static bool load_video_timing(BsFramesMovie *m) {
     m->origin = origin;
     m->duration = duration;
     m->count = count;
-    m->step = duration / (int64_t)count;
+    m->step = step;
     m->media_to_track = origin - src_start;
     return true;
 }
@@ -295,6 +426,14 @@ static bool open_streams(BsFramesMovie *m, const char *path, bool sound) {
             m->channels = (uint32_t)asbd->mChannelsPerFrame;
             if (!bs_frames_start_audio_reader(m)) {
                 return bs_frames_set_error("cannot open AAC decoder");
+            }
+        } else {
+            BsSoundScan scan = isobmff_sound_track(path);
+            if (scan == BsSoundFound) {
+                return bs_frames_set_error("expected AAC on its sample clock; use --no-audio or bloodshot review");
+            }
+            if (scan == BsSoundInconclusive) {
+                return bs_frames_set_error("cannot verify whether movie has audio; use --no-audio or bloodshot review");
             }
         }
     }

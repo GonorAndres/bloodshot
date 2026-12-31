@@ -136,13 +136,20 @@ static bool add_exclude_box(BsAetherUni *u,const BsObject *o,char *err,size_t ca
 // Fine shutter texture alone costs 128 B per simulation cell. Budget both
 // states, scratch, maps, multigrid levels and possible seek checkpoints
 // before allocating any one of them. The longest edge rounds up to four.
-static uint64_t plume_vram_bytes(simd_float3 grid,unsigned flags,unsigned anchors) {
+static inline bool bs_plume_wants_ae36(unsigned sflags,unsigned rmode,bool coupled,float curlDetail) {
+    const unsigned need36=BsPlumeFlowMap|BsPlumeWorleyCauli|BsPlumeScaleInvariant;
+    return !coupled && !(sflags&BsPlumeImpact) && rmode==2u && (sflags&need36)==need36 && curlDetail>0.55f;
+}
+
+static uint64_t plume_vram_bytes(simd_float3 grid,unsigned flags,unsigned anchors,bool retainAe36) {
     uint64_t count=(uint64_t)grid.x*(uint64_t)grid.y*(uint64_t)grid.z;
     bool checkpoints=!(flags&BsPlumeCoupled) || simd_reduce_max(grid)<=176.f;
     uint64_t perCell=((flags&BsPlumeFlowMap) || !checkpoints) ? 576u : (420u+anchors*48u);
     // Refined pair 128 B, shape + skin + receivers 40 B, majorants,
     // four directional orders, fluence and multigrid scratch.
     if ((flags&BsPlumeImpact) && !(flags&(BsPlumeFlowMap|BsPlumeScaleInvariant))) perCell=304u;
+    // Multi-plume ae36 retains up to four coarse RGBA16F rest maps (32 B/cell).
+    if (retainAe36) perCell+=32u;
     return (count>UINT64_MAX/perCell) ? UINT64_MAX : count*perCell;
 }
 
@@ -167,8 +174,11 @@ static inline float bs_plume_em_scale(const BsObject *source,unsigned sflags,boo
 // key, collect moving solid OBBs, and rank the top 8 finite lights.
 static void collect_plume_key_and_lights(const BsTrace *frame,const BsObject *objects,
                                          BsFireBox *box,float age,float shutter,
-                                         BsMovingObbSet *moving,NSMutableData *key) {
+                                         BsMovingObbSet *moving,uint8_t lightIgnore[8],
+                                         uint32_t lightObj[8],NSMutableData *key) {
     memset(moving,0,sizeof(*moving));
+    memset(lightIgnore,0,8);
+    memset(lightObj,0,sizeof(uint32_t)*8);
     float ranked[8]={0};
     for (NSUInteger j=0;j<frame->count;++j) {
         const BsObject *o=objects+j;
@@ -210,20 +220,36 @@ static void collect_plume_key_and_lights(const BsTrace *frame,const BsObject *ob
             // A negative area identifies an ideal point and carries
             // its squared falloff radius instead of an aperture.
             bool point=o->finish.w==BS_DRAW_POINT_LIGHT,cone=point || o->finish.w==BS_DRAW_SPOT;
+            bool oneSided=o->finish.w==BS_DRAW_STUDIO_LIGHT && o->cone.x>0;
+            simd_float3 emit=o->emit.xyz*o->lamp.x;
+            // Mean of the separable cos^2(pi*u)*cos^2(pi*v) window over [-0.5, 0.5]^2.
+            if (o->finish.w==BS_DRAW_DIFFUSER || o->finish.w==BS_DRAW_SILK) emit*=0.25f;
             BsFireLight src={
                 // Floor point-light softening2 to a normal float so 0, -0, or FTZ subnormals
                 // never negate to -0.0f and hit the center.w == 0 end-of-list sentinel.
                 .center=simd_make_float4(o->origin.xyz,point ? -fmaxf(o->cone.z,1e-12f) : o->nx.w),
-                .axis=simd_make_float4(o->z.xyz,cone ? o->cone.y : -1),
-                .flux=simd_make_float4(o->emit.xyz*o->lamp.x,cone ? o->cone.x : -1)
+                // axis.w = -2 marks a one-sided studio panel (area > 0) within the 48-byte
+                // BsFireLight ABI, avoiding smoothstep(0, 0, mu) and point-light collisions.
+                .axis=simd_make_float4(o->z.xyz,cone ? o->cone.y : (oneSided ? -2.f : -1.f)),
+                .flux=simd_make_float4(emit,cone ? o->cone.x : -1)
             };
             simd_float3 cl=simd_clamp(o->origin.xyz,box->lo.xyz,box->lo.xyz+box->span.xyz);
             float ld2=simd_length_squared(o->origin.xyz-cl)+(point ? fmaxf(o->cone.z,0.01f) : 1.0f);
             float power=(point ? 1.0f : o->nx.w)*(0.2126f*src.flux.x+0.7152f*src.flux.y+0.0722f*src.flux.z)/ld2;
+            if (o->finish.w==BS_DRAW_SPOT && o->lamp.y>0.f) power*=sqrtf(bs_spot_gobo_mean(o->lamp.y,NULL));
+            // Match lamp_ignore() in pathtrace_msl_common.metal.inc.
+            bool hasIgn=point || o->finish.w==BS_DRAW_SOFTBOX || o->finish.w==BS_DRAW_STUDIO_LIGHT ||
+                        o->finish.w==BS_DRAW_DIFFUSER || o->finish.w==BS_DRAW_SILK;
+            uint8_t ign=hasIgn ? (uint8_t)((uint32_t)o->cone.w & 255u) : 0u;
+            uint32_t objIdx=(uint32_t)j;
             for (int k=0;k<8 && power>0;++k) {
                 if (power<=ranked[k]) continue;
                 BsFireLight swap=box->lights[k];
                 box->lights[k]=src; src=swap;
+                uint8_t swapIgn=lightIgnore[k];
+                lightIgnore[k]=ign; ign=swapIgn;
+                uint32_t swapObj=lightObj[k];
+                lightObj[k]=objIdx; objIdx=swapObj;
                 float weaker=ranked[k];
                 ranked[k]=power; power=weaker;
             }
@@ -242,6 +268,7 @@ static void fill_aether_uni(BsAetherUni *u,const BsTrace *frame,const BsObject *
     float curlDetail=source->scatter.z, dropletUm=source->scatter.w;
     bool impact=(sflags & BsPlumeImpact)!=0;
     memset(u, 0, sizeof(*u));
+    u->ext = box->ext;
     u->mode = simd_make_float4((float)rmode, (float)sflags, (float)BsAetherMaxBounces, 1.0f);
     u->albedo = source->media;
     u->optics = simd_make_float4(dropletUm, curlDetail, fmaxf(source->cone.z, 1.0f), age);
@@ -387,6 +414,11 @@ static bool validate_plume(const BsObject *source,const BsAetherUni *fields,bool
     float chemi=source->surface.z;
     if (!isfinite(chemi) || chemi<0.f) {
         bs_err_set(err,cap,"Scene3D plume chemiluminescence must be finite and >= 0");
+        return false;
+    }
+    float visc=source->surface.w;
+    if (!isfinite(visc) || visc<0.f) {
+        bs_err_set(err,cap,"Scene3D plume viscosity must be finite and >= 0");
         return false;
     }
     if (!isfinite(dropletUm) || (dropletUm!=0.f && (dropletUm<2.f || dropletUm>200.f))) {

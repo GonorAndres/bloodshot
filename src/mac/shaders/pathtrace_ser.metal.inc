@@ -20,6 +20,7 @@ struct Coverage {
     device const MapBank *bank;
     uint key;
     uint within; // 1 + the volume these rays start inside, or 0 in open air
+    float behindBound; // 0 = always verify; > 0 skips tri_hit_behind past this distance
 };
 template <typename T> struct RayScene {
     T tree;
@@ -28,9 +29,12 @@ template <typename T> struct RayScene {
 #if SPECIALIZE
     SphereScene spheres;
 #endif
+#if SPECIALIZE && MOVING && !DEFORMING && defined(BS_SURFACE_ONLY) && BS_SURFACE_ONLY
+    instance_acceleration_structure staticTree;
+#endif
 };
 using World=RayScene<Tree>;
-#if MOVING == 2
+#if DEFORMING
 using PinholeTree=Tree;
 using PinholeQuery=Query;
 #else
@@ -57,30 +61,126 @@ Coverage ray_coverage(Coverage c,ray r) {
     return c;
 }
 
-// Use the same V flip, UV scale and sampler as a linear data map. Each
-// triangle gets one stable draw per ray, independent of traversal order.
-bool covered(Coverage c,device const Object &o,uint primitive,float2 bc) {
-    uint binding=alpha_binding(o);
-    if (!binding) return true;
-    device const uint *tri=c.indices+o.span.z+3*primitive;
-    device const Vertex *mesh=c.vertices+o.span.x;
+// Paint3D word 7 (uv.y) stores metallic_delta in [-1, 1], or 2 + alpha in
+// [2, 3] for per-vertex coverage alpha (metallic_delta == 0); see
+// bs_paint_word7_valid in pathtrace_draw_abi.h.
+inline float paint_vertex_alpha(float w7) { return w7>=2.f ? (w7-2.f) : 1.f; }
+inline float paint_metallic_delta(float w7) { return w7>=2.f ? 0.f : w7; }
+
+// Use the same V flip, UV scale and sampler as a linear data map, multiplied
+// by barycentric per-vertex coverage alpha when present on a painted mesh.
+inline float sample_coverage_alpha(device const Vertex *vertices,device const uint *indices,
+                                   device const MapBank &bank,device const Object &o,
+                                   uint binding,uint primitive,float2 bc) {
+    device const uint *tri=indices+o.span.z+3*primitive;
+    device const Vertex *mesh=vertices+o.span.x;
     float2 a=mesh[tri[0]].uv;
     float2 uv=a+(mesh[tri[1]].uv-a)*bc.x+(mesh[tri[2]].uv-a)*bc.y;
     MapUV st={image_uv(uv,o.maps.w),float2(0),float2(0)};
-    float alpha=saturate(image_map(*c.bank,float(binding),st,false).r);
+    float alpha=saturate(image_map(bank,float(binding),st,false).r);
+    if ((o.span.y&kBsPaint)!=0u) {
+        uint offset=(o.span.y&kBsCountMask)*((o.span.y&kBsTwoPoses)!=0u ? 2u : 1u);
+        device const Vertex *paint=mesh+offset;
+        float a0=paint_vertex_alpha(paint[tri[0]].uv.y);
+        float a1=paint_vertex_alpha(paint[tri[1]].uv.y);
+        float a2=paint_vertex_alpha(paint[tri[2]].uv.y);
+        alpha*=saturate(a0+(a1-a0)*bc.x+(a2-a0)*bc.y);
+    }
+    return alpha;
+}
+
+// Each triangle gets one stable draw per ray, independent of traversal order.
+bool covered(Coverage c,device const Object &o,uint primitive,float2 bc) {
+    uint binding=alpha_binding(o);
+    if (!binding) return true;
+    float alpha=sample_coverage_alpha(c.vertices,c.indices,*c.bank,o,binding,primitive,bc);
     if (o.optic.w>0) return alpha>=o.optic.w;
     return alpha>uniform01(c.key^hash32(o.label.x+0x1cc3u)^hash32(primitive+0x2351u));
 }
 
-// Auxiliary rays have no intersection function table. Advance by the
-// smallest representable distance so a rejected mask costs no pane or
-// bounce budget and cannot hide another layer immediately behind it.
-template <typename T, typename Q>
-auto visible_hit(Q q,ray r,RayScene<T> s,uint mask,float time) {
+// Auxiliary rays have no intersection function table. On non-motion trees,
+// walk one intersection_query so overlapping transparent alpha_map cards are
+// tested in a single O(N) traversal instead of restarting closest-hit BVH
+// traversal O(N^2) times (and stop immediately on the first covered hit for
+// shadow any-hit queries). Keep it out-of-line so software-BVH lowering does
+// not duplicate the query frame across every caller; !has_alpha eliminates it.
+__attribute__((noinline)) intersector<triangle_data,instancing>::result_type
+visible_hit_alpha(ray r,RayScene<instance_acceleration_structure> s,uint mask,bool any_hit) {
+    intersection_params params;
+    params.assume_geometry_type(geometry_type::triangle);
+    params.force_opacity(forced_opacity::non_opaque);
+    params.accept_any_intersection(any_hit);
+    intersection_query<triangle_data,instancing> iq(r,s.tree,mask,params);
+    Coverage cov=ray_coverage(s.coverage,r);
+    while (iq.next()) {
+        uint i=iq.get_candidate_instance_id();
+        uint p=iq.get_candidate_primitive_id();
+        float2 bc=iq.get_candidate_triangle_barycentric_coord();
+        if (covered(cov,s.objects[i],p,bc)) {
+            iq.commit_triangle_intersection();
+            if (any_hit) break;
+        }
+    }
+    intersector<triangle_data,instancing>::result_type out = {};
+    out.type=iq.get_committed_intersection_type();
+    if (out.type==intersection_type::triangle) {
+        out.distance=iq.get_committed_distance();
+        out.instance_id=iq.get_committed_instance_id();
+        out.primitive_id=iq.get_committed_primitive_id();
+        out.geometry_id=iq.get_committed_geometry_id();
+        out.triangle_barycentric_coord=iq.get_committed_triangle_barycentric_coord();
+        out.triangle_front_facing=iq.is_committed_triangle_front_facing();
+    }
+    return out;
+}
+
+inline auto visible_hit(intersector<triangle_data,instancing> q,ray r,
+                        RayScene<instance_acceleration_structure> s,uint mask,float time,
+                        bool any_hit=false) {
+    if (has_alpha) return visible_hit_alpha(r,s,mask,any_hit);
+    return intersect_ray(q,r,s.tree,mask,time);
+}
+
+#if MOVING
+// Metal's intersection_query does not accept motion tags; advance by the
+// smallest representable distance so a rejected mask costs no pane or bounce
+// budget and cannot hide another layer immediately behind it.
+inline auto visible_hit(Query q,ray r,RayScene<Tree> s,uint mask,float time,bool any_hit=false) {
+#if SPECIALIZE && !DEFORMING && defined(BS_SURFACE_ONLY) && BS_SURFACE_ONLY
+    if (has_split_tlas) {
+        intersector<triangle_data,instancing> sq;
+        sq.assume_geometry_type(geometry_type::triangle);
+        sq.force_opacity(forced_opacity::opaque);
+        sq.accept_any_intersection(any_hit);
+        auto sh=sq.intersect(r,s.staticTree,mask);
+        Query::result_type out={};
+        out.type=intersection_type::none;
+        if (sh.type==intersection_type::triangle) {
+            out.type=intersection_type::triangle;
+            out.distance=sh.distance;
+            out.instance_id=sh.user_instance_id;
+            out.primitive_id=sh.primitive_id;
+            out.geometry_id=sh.geometry_id;
+            out.triangle_barycentric_coord=sh.triangle_barycentric_coord;
+            out.triangle_front_facing=sh.triangle_front_facing;
+            if (any_hit) return out;
+            r.max_distance=sh.distance;
+        }
+        auto mh=q.intersect(r,s.tree,mask,time);
+        if (mh.type==intersection_type::triangle &&
+            (out.type==intersection_type::none || mh.distance<out.distance)) {
+            out=mh;
+            out.instance_id=mh.user_instance_id;
+        }
+        return out;
+    }
+#endif
+    (void)any_hit;
     auto hit=intersect_ray(q,r,s.tree,mask,time);
     if (has_alpha) {
+        Coverage cov=ray_coverage(s.coverage,r);
         while (hit.type==intersection_type::triangle &&
-               !covered(ray_coverage(s.coverage,r),s.objects[hit.instance_id],hit.primitive_id,hit.triangle_barycentric_coord)) {
+               !covered(cov,s.objects[hit.instance_id],hit.primitive_id,hit.triangle_barycentric_coord)) {
             r.min_distance=as_type<float>(as_type<uint>(abs(hit.distance))+1u);
             if (r.min_distance>r.max_distance) { hit.type=intersection_type::none; break; }
             hit=intersect_ray(q,r,s.tree,mask,time);
@@ -88,6 +188,7 @@ auto visible_hit(Q q,ray r,RayScene<T> s,uint mask,float time) {
     }
     return hit;
 }
+#endif
 
 uint ballot32(bool yes) { return uint(simd_vote::vote_t(simd_ballot(yes))); }
 struct PathHit {
@@ -147,13 +248,32 @@ PathHit first_hit(World world,device const Object *objects,TieTable order,ray r,
     PathHit out={~0u,0,0,float2(0)};
     if (!has_ties && !has_alpha) {
         q.force_opacity(forced_opacity::opaque);
-#if MOVING
-        auto h=q.intersect(r,world.tree,mask,time);
-#else
-        auto h=q.intersect(r,world.tree,mask);
+#if SPECIALIZE && MOVING && !DEFORMING && defined(BS_SURFACE_ONLY) && BS_SURFACE_ONLY
+        if (has_split_tlas) {
+            intersector<triangle_data,instancing> sq;
+            sq.assume_geometry_type(geometry_type::triangle);
+            sq.force_opacity(forced_opacity::opaque);
+            auto sh=sq.intersect(r,world.staticTree,mask);
+            ray mr=r;
+            if (sh.type==intersection_type::triangle) {
+                out=PathHit{sh.user_instance_id,sh.primitive_id,sh.distance,sh.triangle_barycentric_coord};
+                mr.max_distance=sh.distance;
+            }
+            auto mh=q.intersect(mr,world.tree,mask,time);
+            if (mh.type==intersection_type::triangle &&
+                (out.instance_id==~0u || mh.distance<out.distance))
+                out=PathHit{mh.user_instance_id,mh.primitive_id,mh.distance,mh.triangle_barycentric_coord};
+        } else
 #endif
-        if (h.type==intersection_type::triangle)
-            out=PathHit{h.instance_id,h.primitive_id,h.distance,h.triangle_barycentric_coord};
+        {
+#if MOVING
+            auto h=q.intersect(r,world.tree,mask,time);
+#else
+            auto h=q.intersect(r,world.tree,mask);
+#endif
+            if (h.type==intersection_type::triangle)
+                out=PathHit{h.instance_id,h.primitive_id,h.distance,h.triangle_barycentric_coord};
+        }
     } else {
         q.force_opacity(forced_opacity::non_opaque);
 #if MOVING && defined(BS_SURFACE_ONLY) && !BS_SURFACE_ONLY
@@ -251,8 +371,8 @@ inline bool null_medium_solid_hit(World world, device const Object *objects,
 #endif
 }
 
-// Exact variant for path() rays that carry the TieTable (handles MOVING == 1/2
-// same-winding coplanar ties via first_face's nullBank filter).
+// With motion, first_face's nullBank filter preserves same-winding
+// coplanar ties in path() rays that carry the TieTable.
 inline bool null_medium_solid_hit_ordered(World world, device const Object *objects,
                                           TieTable order, device const MapBank &bank,
                                           float3 origin, float3 dir, float tLo, float tHi,

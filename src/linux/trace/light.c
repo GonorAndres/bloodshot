@@ -5,15 +5,7 @@
 #include "reservoir.h"
 #include "probes.h"
 #include "medium.h"
-#include "../../gpu/light_tree.h"
-
-static inline float lt_emit_energy(V e) {
-  float r=fmaxf(0.f,e.x),g=fmaxf(0.f,e.y),b=fmaxf(0.f,e.z);
-  float lum=0.2126f*r+0.7152f*g+0.0722f*b;
-  float pk=fmaxf(r,fmaxf(g,b));
-  // Blend luminance and peak so saturated emitters stay well sampled.
-  return 0.5f*(lum+pk);
-}
+#include "light_pick.h"
 static inline void lt_fill_finite(const Object *o,uint32_t obj_id,BsLightTreeInput *out) {
   const Material *m=&o->m;
   const float pi=bs_lt_pi(),kind=m->finish.w,energy=lt_emit_energy(m->emit.xyz);
@@ -52,7 +44,9 @@ static inline void lt_fill_finite(const Object *o,uint32_t obj_id,BsLightTreeInp
       out->flags=BS_LIGHT_TREE_FLAG_OMNI;
     } else if (kind==BS_DRAW_SPOT) {
       out->axis[0]=z.x; out->axis[1]=z.y; out->axis[2]=z.z;
-      out->theta_e=fminf(pi,acosf(bs_lt_clampf(m->cone.y,-1.f,1.f))+1.e-4f);
+      float theta_e=fminf(pi,acosf(bs_lt_clampf(m->cone.y,-1.f,1.f))+1.e-4f);
+      out->flux*=pt_spot_door_tighten(m,NULL,&theta_e);
+      out->theta_e=theta_e;
     } else {
       out->axis[0]=z.x; out->axis[1]=z.y; out->axis[2]=z.z;
       out->theta_e=0.5f*pi;
@@ -241,9 +235,14 @@ V pt_emitted(const World *w,const Object *o,V p,V outgoing) {
 static float uniform_pdf(const Object *o,float pick,V d,float dist) {
   return pick*sq(dist)/hi(1.e-15f,fabsf(dot(d,o->m.z.xyz))*o->area);
 }
+static inline float finite_light_pmf(const World *w,const Object *o,V lt_p,V lt_n) {
+  if (w->light_tree) return lt_pmf(w,o,lt_p,lt_n);
+  if (pt_small_light_active(w)) return small_light_pmf(w,o,lt_p,lt_n);
+  return (1-w->env_p)*o->pmf;
+}
 float pt_light_pdf(const World *w,const Object *o,Ray r,float dist,V lt_p,V lt_n) {
   if (pt_studio_backface(&o->m,-r.d)) return 0;
-  float pick=w->light_tree ? lt_pmf(w,o,lt_p,lt_n) : (1-w->env_p)*o->pmf;
+  float pick=finite_light_pmf(w,o,lt_p,lt_n);
   return uniform_pdf(o,pick,r.d,dist)*portal_density(o,r.o,r.d*dist);
 }
 static const Object *emitter(const World *w,float select) {
@@ -253,6 +252,13 @@ static const Object *emitter(const World *w,float select) {
     if (w->objects[w->lights[mid]].cdf>select) right=mid; else left=mid+1;
   }
   return w->objects+w->lights[left];
+}
+static inline const Object *pick_emitter(const World *w,V lt_p,V lt_n,float u,float *pick) {
+  if (w->light_tree) return lt_sample(w,lt_p,lt_n,u,pick);
+  if (pt_small_light_active(w)) return small_light_sample(w,lt_p,lt_n,u,pick);
+  const Object *o=emitter(w,u);
+  *pick=o->pmf*(1-w->env_p);
+  return o;
 }
 static Source panel(const Object *o,float pick,V p,float a,float b,V *at) {
   Source light={.specular_scale=pt_lamp_specular_scale(&o->m),.delta=pt_lamp_hidden_field(&o->m),
@@ -276,14 +282,8 @@ static Source propose(const World *w,V p,V lt_p,V lt_n,float a,float b,float sel
   }
   if (!w->light_count) return light;
   float u=(select-w->env_p)/(1-w->env_p),pick=0;
-  const Object *o;
-  if (w->light_tree) {
-    o=lt_sample(w,lt_p,lt_n,u,&pick);
-    if (!o) return light;
-  } else {
-    o=emitter(w,u);
-    pick=o->pmf*(1-w->env_p);
-  }
+  const Object *o=pick_emitter(w,lt_p,lt_n,u,&pick);
+  if (!o) return light;
   const Material *m=&o->m;
   light.group=pt_light_group(m);
   if (m->finish.w==8) {
@@ -350,10 +350,10 @@ V pt_visibility(const World *w,V p,V d,float length,float time) {
   return pt_visibility_from(w,p,d,length,time,0,0);
 }
 static V visibility_skipped(const World *w,V p,V d,float length,float time,float start,
-                            unsigned ignore,uint32_t within,uint32_t seed,bool *skipped) {
-  float end=endpoint(length);
-  bool clear_shadow=w->glass && !w->dispersion && w->c[BS_CAM_DENOISE_PASSES]>0 && w->c[BS_CAM_HISTORY_COUNT]==0 &&
-      w->c[BS_CAM_FIREFLY_LIMIT]>0 && w->c[BS_CAM_PHOTONS]==0 && w->c[BS_CAM_BOUNCES]>=4;
+                            unsigned ignore,uint32_t within,uint32_t seed,
+                            const Object *star,bool *skipped,float *hit_t) {
+  float end=star ? FLT_MAX : endpoint(length);
+  bool clear_shadow=pt_clear_shadow(w);
   const bool has_med=w->mediums!=NULL;
   PtMediumStack media={0};
   float seg_start=start;
@@ -368,12 +368,16 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
   V tau=rgb(1);
   unsigned trans_hits=0;
   for (unsigned k=0;k<32;k++) {
-    Hit h=pt_hit(w,(Ray){p,d},time,(ignore || clear_shadow || w->med_tlas_nulls) ? NearestShadow : Shadow,start,end);
+    Hit h=pt_hit(w,(Ray){p,d},time,(star || ignore) ? NearestShadow : Shadow,start,end);
     if (!found(h))
-      return has_med ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,end,time,k,seed) : tau;
+      return star ? rgb(0) : ((has_med || media.n>0) ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,end,time,k,seed) : tau);
     if (w->med_tlas_nulls && !pt_is_sphere_hit(w,h.id) && w->objects[h.id].null_med)
       pt_null_medium_shadow_solid(w,p,d,start,end,time,ignore,&h);
     const Object *o=w->objects+h.id;
+    if (star && o==star && !pt_is_sphere_hit(w,h.id)) {
+      if (hit_t) *hit_t=h.t;
+      return (has_med || media.n>0) ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,h.t,time,k,seed) : tau;
+    }
     const Material *m=&o->m;
     if (ignore && !m->finish.w && (((unsigned)m->origin.w>>1)&255u)==ignore) {
       // A source inside its own housing still sees every other caster.
@@ -395,8 +399,8 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
       int32_t cur=pt_medium_top(&media);
       if (cur>=0) tau*=pt_shadow_segment_tau(w,&w->objects[cur],p,d,seg_start,h.t,time,k,seed);
       else if (!front) tau*=pt_shadow_segment_tau(w,o,p,d,seg_start,h.t,time,k,seed);
-      if (front) pt_medium_push(&media,(int32_t)h.id,pt_obj_prio(o));
-      else pt_medium_remove(&media,(int32_t)h.id);
+      float eps=hi(0x1p-19f,h.t*0x1p-18f);
+      pt_cross_null_medium_shadow(w,h.id,front,p,d,hi(start,h.t-eps),lo(end,h.t+eps),time,ignore,&media);
       seg_start=h.t;
       if (peak(tau)<=0.f) return rgb(0);
     } else if (m->finish.w==BS_DRAW_INSTANCE && ((uint32_t)m->origin.w&BS_DRAW_TRANSPARENT_SHADOWS_BIT) &&
@@ -469,29 +473,23 @@ static V visibility_skipped(const World *w,V p,V d,float length,float time,float
     } else return rgb(0);
     start=h.t+hi(0x1p-19f,h.t*0x1p-18f);
     if (start>=end)
-      return has_med ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,end,time,k,seed) : tau;
+      return star ? rgb(0) : ((has_med || media.n>0) ? tau*pt_medium_last_stretch(w,&media,p,d,seg_start,end,time,k,seed) : tau);
   }
   return rgb(0);
 }
 V pt_visibility_med(const World *w,V p,V d,float length,float time,float start,
                     unsigned ignore,uint32_t within,uint32_t seed,bool *skipped) {
-  return visibility_skipped(w,p,d,length,time,start,ignore,within,seed,skipped);
+  return visibility_skipped(w,p,d,length,time,start,ignore,within,seed,NULL,skipped,NULL);
 }
 V pt_visibility_from(const World *w,V p,V d,float length,float time,float start,unsigned ignore) {
-  return visibility_skipped(w,p,d,length,time,start,ignore,0u,0u,NULL);
+  return visibility_skipped(w,p,d,length,time,start,ignore,0u,0u,NULL,NULL,NULL);
 }
 static inline Source source(bool panels,const World *w,V p,V lt_p,V lt_n,V u,bool last,bool seed) {
   if (panels) {
     V at;
     float pick=0;
-    const Object *o;
-    if (w->light_tree) {
-      o=lt_sample(w,lt_p,lt_n,u.z,&pick);
-      if (!o) return (Source){0};
-    } else {
-      o=emitter(w,u.z);
-      pick=(1-w->env_p)*o->pmf;
-    }
+    const Object *o=pick_emitter(w,lt_p,lt_n,u.z,&pick);
+    if (!o) return (Source){0};
     return panel(o,pick,p,u.x,u.y,&at);
   }
   return propose(w,p,lt_p,lt_n,u.x,u.y,u.z,last,seed);
@@ -501,7 +499,7 @@ static inline __attribute__((always_inline)) Candidate select_light(
   // Keep one light-tree query point across translucent-sheet flips so NEE and
   // BSDF-hit MIS evaluate the exact same selection PMF.
   V lt_p=l->fiber ? s->p : pt_offset(s,s->geometric);
-  V lt_n=w->light_tree ? pt_light_tree_normal(l) : rgb(0);
+  V lt_n=(w->light_tree || pt_small_light_active(w)) ? pt_light_tree_normal(l) : rgb(0);
   V p=lt_p;
   Source light=source(panels,w,p,lt_p,lt_n,u,last,seed);
   if (l->through && dot(l->frame.z,light.direction)<0) {
@@ -545,11 +543,13 @@ V pt_connect(const World *w,Candidate pick,float scale,float time,unsigned seed,
   Ray r={pick.origin,pick.dir};
   float start=l->fiber ? pt_fiber_exit(w,s,l->m,r,time,pick.distance,Shadow) : 0;
   bool skipped=false;
+  float star_t=pick.distance;
+  v=visibility_skipped(w,pick.origin,pick.dir,pick.distance,time,start,pick.ignore,0u,seed,
+                       pick.star,&skipped,&star_t);
   if (pick.star) {
-    Hit hit=pt_hit(w,r,time,NearestShadow,start,FLT_MAX);
-    if (!found(hit) || w->objects+hit.id!=pick.star) return rgb(0);
-    v=rgb(pt_coronal_T(&pick.star->m,r,hit.t,seed+4));
-  } else v=visibility_skipped(w,pick.origin,pick.dir,pick.distance,time,start,pick.ignore,0u,seed,&skipped);
+    if (peak(v)<=0) return rgb(0);
+    v*=pt_coronal_T(&pick.star->m,r,star_t,seed+4);
+  }
   // A BSDF continuation ray stops on an ignored shadow_group occluder, so NEE owns the full weight.
   if (skipped && peak(v)>0) {
     if (pick.diff_w==pick.mis_w) {

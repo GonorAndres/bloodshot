@@ -39,10 +39,12 @@ inline bool medium_step(thread MediumDDA &d,device const MapBank &bank,device co
                         float reach,float floorRate,bool emission,float scatterScale,float rateMult,
                         thread uint &key) {
     key=hash32(key+0x9e3779b9u);
-    float tau=-log(1.f-(float(key>>9)+.5f)*0x1p-23f);
-    while (tau>=(d.end-d.t)*d.rate) {
-        if (d.end>=reach) return false;
-        tau=max(0.f,tau-(d.end-d.t)*d.rate);
+    float tau=-precise::log(1.f-(float(key>>9)+.5f)*0x1p-23f);
+    for (;;) {
+        float span=(d.end-d.t)*d.rate;
+        if (d.rate>0.f && tau<span) break;
+        if (!(d.end<reach)) return false;
+        tau=max(0.f,tau-span);
         d.t=d.end;
         uint3 c=uint3(d.cell);
         float4 upper=float4(bank.volumeBounds[m.meta.x][(c.z*d.dims.y+c.y)*d.dims.x+c.x]);
@@ -54,20 +56,25 @@ inline bool medium_step(thread MediumDDA &d,device const MapBank &bank,device co
         float rate=max(1.002f*bound,min(rateMult*bound,d.budget));
         if (emission && upper.z*mask>0.f) rate=max(rate,d.budget);
         d.rate=rate>0.f ? max(min(rate,global),scatter>0.f ? floorRate : 0.f) : 0.f;
-        float edge=min(d.next.x,min(d.next.y,d.next.z));
-        d.end=min(edge,reach);
+        float edge=reach;
+        if (d.next.x<edge) edge=d.next.x;
+        if (d.next.y<edge) edge=d.next.y;
+        if (d.next.z<edge) edge=d.next.z;
+        d.end=edge;
         bool3 crossFace=d.next<=d.end;
         d.cell+=select(int3(0),d.stride,crossFace);
         d.next=select(d.next,d.next+d.delta,crossFace);
         d.next=select(d.next,float3(INFINITY),d.cell==d.last);
     }
-    d.t=min(d.end,d.t+tau/d.rate);
+    if (!(d.rate>0.f)) return false;
+    float nextT=d.t+tau/d.rate;
+    d.t=nextT<d.end ? nextT : d.end;
     return d.t<reach;
 }
 inline float3 medium_transmittance_scaled(device const MapBank &bank,device const HeteroMedium &m,
                                           device const Object &o,float time,float3 origin,float3 dir,
                                           float dist,uint key,float scatterScale,float rateMult) {
-    if (dist<=0.f) return float3(1.f);
+    if (!(dist>0.f)) return float3(1.f);
     float3 lo, ld;
     hetero_to_local_ray(o,time,origin,dir,lo,ld);
     float3 tr=float3(1.f);
@@ -159,10 +166,11 @@ inline float3 medium_visibility(World scene,device const Object *objects,device 
                 uint inst=h.type==intersection_type::none ? ~0u : h.instance_id;
                 float hdist=h.type==intersection_type::none ? end : h.distance;
                 bool front=h.type==intersection_type::none ? true : h.triangle_front_facing;
+                bool isSphere=false;
 #if SPECIALIZE
                 if (has_spheres) {
                     SphereQueryHit sh=sphere_query_closest(scene.spheres,ray(p,d,0.f,hdist),2u,hdist,time);
-                    if (sh.hit) { inst=sh.instance_id; hdist=sh.distance; front=true; }
+                    if (sh.hit) { inst=sh.instance_id; hdist=sh.distance; front=true; isSphere=true; }
                 }
 #endif
                 uint skey=hash32(as_type<uint>(p.x)^(as_type<uint>(p.y)*0x9e3779b9u)^
@@ -170,7 +178,7 @@ inline float3 medium_visibility(World scene,device const Object *objects,device 
                 if (inst==~0u)
                     return end<.9e5f ? medium_transmittance_scaled(bank,*hm,bo,time,p,d,end,skey,scatterScale,rateMult)
                                      : float3(1.f);
-                if (is_null_medium(bank,objects[inst])) {
+                if (!isSphere && is_null_medium(bank,objects[inst])) {
                     float eps=max(0x1p-19f,hdist*0x1p-18f);
                     PathHit sh; bool sf=true;
                     if (null_medium_solid_hit(scene,objects,bank,p,d,max(0.f,hdist-eps),min(end,past_pane(hdist)),2u,time,sh,sf)) {
@@ -188,11 +196,14 @@ inline float3 medium_visibility(World scene,device const Object *objects,device 
                 }
                 device const Object &ho=objects[inst];
                 uchar hp=obj_dielectric_priority(bank,ho);
+                device const MatExt *se=(has_mat_ext && !isSphere && ho.finish.w==0 && ho.medium.w<=1.f)
+                    ? mat_ext_lookup(bank,ho.label.x) : nullptr;
                 bool passable=(ignore && ho.finish.w==0 && ((uint(ho.origin.w)>>1u)&255u)==ignore) ||
                     ho.finish.w==-6 || ho.finish.w==-4 ||
-                    (ho.finish.w==0 && ho.medium.w==1.f && medium_lookup(bank,ho.label.x)!=nullptr) ||
+                    (!isSphere && ho.finish.w==0 && ho.medium.w==1.f && medium_lookup(bank,ho.label.x)!=nullptr) ||
                     (has_transparent_shadows(ho) && obj_is_dielectric(ho,hp) && ho.lamp.w>0.f) ||
-                    (clear_shadow && obj_is_dielectric(ho,hp) && ho.optic.z==0);
+                    (clear_shadow && obj_is_dielectric(ho,hp) && ho.optic.z==0) ||
+                    (se && (se->sheer & 0xffffu)!=0u);
                 if (!passable) return float3(0.f);
             }
         }

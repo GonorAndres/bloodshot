@@ -26,6 +26,8 @@ bool pt_material_validate(const Material *m, char *reason, size_t cap) {
   if (!integer(m->close_y.w,0,5))
     return mat_fail(reason,cap,"reflection_set=%g out of integer [0, 5]",m->close_y.w);
   if (kind==BS_DRAW_CRYO) return mat_fail(reason,cap,"Scene3D cryo fields require the Metal backend");
+  if (kind==BS_DRAW_PLUME && m->detail.x==BS_PLUME_EXT)
+    return mat_fail(reason,cap,"Scene3D plume extended shape/look fields require the Metal backend");
   if (kind==BS_DRAW_MIST) {
     if (m->cone.y!=sat(m->cone.y))
       return mat_fail(reason,cap,"mist folds=%g out of [0, 1]",m->cone.y);
@@ -177,7 +179,7 @@ bool pt_material_validate(const Material *m, char *reason, size_t cap) {
     if (m->detail.x==BS_PLUME_EXCLUDE_BOX)
       return mat_fail(reason,cap,"Scene3D volume exclusion boxes require the Metal backend");
     if (m->scatter.x!=0 || m->scatter.y!=0 || m->scatter.z!=0 || m->scatter.w!=0 ||
-        (m->detail.x>0 && (m->fuzz.w!=0 || m->surface.x!=0 || m->surface.y!=0 || m->surface.z!=0 ||
+        (m->detail.x>0 && (m->fuzz.w!=0 || m->surface.x!=0 || m->surface.y!=0 || m->surface.z!=0 || m->surface.w!=0 ||
             m->aux_maps.x!=0 || m->aux_maps.y!=0 || m->aux_maps.z!=0 || m->aux_maps.w!=0 ||
             m->spec_tint.x!=0 || m->spec_tint.y!=0 || m->spec_tint.z!=0 || m->spec_tint.w!=0)))
       return mat_fail(reason,cap,"Scene3D plume extended solver/render/curl/droplet fields require the Metal backend");

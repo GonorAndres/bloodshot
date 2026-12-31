@@ -16,12 +16,16 @@ static bool ae_vcycle(id<MTLCommandBuffer> cb, bool open, char *err, size_t cap)
     id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "AetherVol MG", err, cap);
     if (!ce) return false;
     float openF = open ? 1.0f : 0.0f;
+    id<MTLTexture> base = g_ae.mgP[0][0];
+    simd_float3 n0 = simd_make_float3((float)base.width, (float)base.height, (float)base.depth);
     for (int l = 0; l < levels - 1; ++l) {
         id<MTLTexture> p0 = g_ae.mgP[l][0], pn = g_ae.mgP[l + 1][0];
+        float invH = 1.0f / (float)(1u << l);
         MgLevel ml = {
             simd_make_uint4((uint32_t)p0.width, (uint32_t)p0.height, (uint32_t)p0.depth, 0),
             simd_make_uint4((uint32_t)pn.width, (uint32_t)pn.height, (uint32_t)pn.depth, 0),
-            simd_make_float4(openF, kPre[0], 0.0f, 0.0f)
+            simd_make_float4(openF, kPre[0], 0.0f, 0.0f),
+            simd_make_float4(n0 * invH, 0.0f)
         };
         for (int s = 0; s < 2; ++s) {
             ml.meta.y = kPre[s];
@@ -38,7 +42,8 @@ static bool ae_vcycle(id<MTLCommandBuffer> cb, bool open, char *err, size_t cap)
     int c = levels - 1;
     MgLevel cm = {
         simd_make_uint4((uint32_t)g_ae.mgP[c][0].width, (uint32_t)g_ae.mgP[c][0].height, (uint32_t)g_ae.mgP[c][0].depth, 0),
-        simd_make_uint4(0, 0, 0, 0), simd_make_float4(openF, kCoarse[0], 0.0f, 0.0f)
+        simd_make_uint4(0, 0, 0, 0), simd_make_float4(openF, kCoarse[0], 0.0f, 0.0f),
+        simd_make_float4(n0 * (1.0f / (float)(1u << c)), 0.0f)
     };
     for (int s = 0; s < 16; ++s) {
         cm.meta.y = kCoarse[s & 3];
@@ -48,9 +53,11 @@ static bool ae_vcycle(id<MTLCommandBuffer> cb, bool open, char *err, size_t cap)
         });
     }
     for (int l = levels - 2; l >= 0; --l) {
+        float invH = 1.0f / (float)(1u << l);
         MgLevel ml = {
             simd_make_uint4((uint32_t)g_ae.mgP[l][0].width, (uint32_t)g_ae.mgP[l][0].height, (uint32_t)g_ae.mgP[l][0].depth, 0),
-            simd_make_uint4(0, 0, 0, 0), simd_make_float4(openF, kPost[0], 0.0f, 0.0f)
+            simd_make_uint4(0, 0, 0, 0), simd_make_float4(openF, kPost[0], 0.0f, 0.0f),
+            simd_make_float4(n0 * invH, 0.0f)
         };
         ae_enc_dispatch(ce, &(BsAeDispatchSpec){
             .pass = AeMgProlong, .w = ml.dim.x, .h = ml.dim.y, .d = ml.dim.z, .b0 = &ml, .l0 = sizeof(ml),
@@ -161,6 +168,41 @@ static bool ae_run_stokes_settle(id<MTLCommandBuffer> cb, const BsAetherStepSpec
         }, err, cap)) return false;
     if (!ae_copy3(cb, g_ae.gasTmp, sp->gasB, err, cap)) return false;
     *uProv = uDst;
+    return true;
+}
+
+// Implicit damped-Jacobi kinematic-viscosity diffusion (I - nu * dt * laplacian) u = u*.
+// Uses an odd sweep count so the final result always lands in sp->prov or g_ae.curlTmp,
+// leaving g_ae.gasTmp free for ae_run_moving_solids without an extra blit copy.
+static bool ae_run_viscosity(id<MTLCommandBuffer> cb, const BsAetherStepSpec *sp,
+                             id<MTLTexture> __strong *uProv, bool open, char *err, size_t cap) {
+    const BsFireBox *box = sp->box;
+    NSUInteger w = (NSUInteger)box->grid.x, h = (NSUInteger)box->grid.y, d = (NSUInteger)box->grid.z;
+    double dt = (double)box->grid.w, nu = (double)sp->viscosity;
+    double hx = fmax((double)box->span.x / (double)w, 1e-6);
+    double hy = fmax((double)box->span.y / (double)h, 1e-6);
+    double hz = fmax((double)box->span.z / (double)d, 1e-6);
+    double ax = fmin(nu * dt / (hx * hx), 1e6);
+    double ay = fmin(nu * dt / (hy * hy), 1e6);
+    double az = fmin(nu * dt / (hz * hz), 1e6);
+    double aMax = fmax(ax, fmax(ay, az));
+    if (!(aMax > 0.0)) return true;
+    int sweeps = (aMax < 0.25) ? 3 : ((aMax < 2.0) ? 5 : 9);
+    simd_float4 meta = simd_make_float4((float)ax, (float)ay, (float)az, open ? 1.0f : 0.0f);
+    id<MTLTexture> uRhs = *uProv;
+    id<MTLTexture> buf[2] = { (uRhs == g_ae.curlTmp) ? sp->prov : g_ae.curlTmp, g_ae.gasTmp };
+    id<MTLComputeCommandEncoder> ce = bs_metal_compute(cb, "AetherVol viscosity", err, cap);
+    if (!ce) return false;
+    for (int s = 0; s < sweeps; ++s) {
+        id<MTLTexture> uIn = (s == 0) ? uRhs : buf[(s - 1) & 1];
+        ae_enc_dispatch(ce, &(BsAeDispatchSpec){
+            .pass = AeViscDiffuse, .w = w, .h = h, .d = d,
+            .b0 = box, .l0 = sizeof(*box), .b1 = &meta, .l1 = sizeof(meta),
+            AE_TEX(uRhs, uIn, sp->shape, buf[s & 1]),
+        });
+    }
+    [ce endEncoding];
+    *uProv = buf[0];
     return true;
 }
 

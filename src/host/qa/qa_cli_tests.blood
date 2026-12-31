@@ -1,6 +1,55 @@
 /// Hermetic CLI tests for offline `qa` argument validation and JSON output.
 namespace bloodshot
 
+test "qa.cli: --audio reads paired FFmpeg stream sizes through EOF and rejects malformed WAVs" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("qa-stream-wav")
+        let root = "target/qa-stream-wav-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let path = "$root/tone.wav"
+        let wav = encode_wav_i16(build_faded_tone(48000u32, 1.0, db_to_linear(-15.0)))?
+        std.sys.Fs.write(path, wav)?
+        let (rc, expected, _) = invoke_qa_cli(["--audio", path.clone(), "--json"])
+        assert rc == 0u8
+
+        // Odd-sized metadata with a fake data header, then the real data chunk.
+        let out = std.bytes.Bytes.with_capacity(wav.len() + 18)
+        out.push_bytes(wav.view_of()[0..36])
+        out.push_str("JUNK")
+        out.push_u32_le(9u32)
+        out.push_str("data")
+        out.push_u32_le(std.u32.MAX)
+        out.push_u16_le(0u16)
+        out.push_bytes(wav.view_of()[36..wav.len()])
+        out.put_u32_le(4, std.u32.MAX)
+        out.put_u32_le(58, std.u32.MAX)
+        let stream = std.bytes.Bytes.into_vec(move out)
+        std.sys.Fs.write(path, stream)?
+        let (ok, actual, _) = invoke_qa_cli(["--audio", path.clone(), "--json"])
+        assert ok == 0u8 && actual == expected
+
+        // Unpaired markers, oversized metadata, truncated finite data and a partial stereo frame.
+        let finite = (stream.len() - 8).to_u32()
+        for (offset, size) in [(4u64, finite), (58u64, finite - 54u32), (40u64, std.u32.MAX)] {
+            let bad = stream.clone()
+            std.bytes.store_u32_le(mut bad.items, offset, size)
+            std.sys.Fs.write(path, bad)?
+            let (code, _, message) = invoke_qa_cli(["--audio", path.clone()])
+            assert code == 1u8 && message.contains("invalid WAV")
+        }
+        std.bytes.store_u32_le(mut wav.items, 40, finite)
+        std.sys.Fs.write(path, wav)?
+        let (truncated, _, reason) = invoke_qa_cli(["--audio", path.clone()])
+        assert truncated == 1u8 && reason.contains("truncated WAV data chunk")
+        stream.push(0u8)
+        stream.push(0u8)
+        std.sys.Fs.write(path, stream)?
+        let (partial, _, detail) = invoke_qa_cli(["--audio", path.clone()])
+        assert partial == 1u8 && detail.contains("incomplete WAV frame")
+    }
+}
+
 test "qa.cli: validates args and emits JSON for audio and PNG frame sequences" {
     provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, Host } {
         let (pid, nonce) = std.sys.Fs.temp_seed("qa-cli")
@@ -217,5 +266,110 @@ test "qa.cli: --cues detects opposite-polarity stereo transient without cancella
         ])
         let out_json = std.sys.Stdio.Capture.stdout_text() ?? ""
         assert out_json.contains("\"delta_ms\":112.00")
+    }
+}
+
+test "qa.cli: qa_save_rgba_png rejects overflowing RGBA8 dimensions and unaligned buffers" {
+    provide { std.sys.SystemFs } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("qa-rgba-bounds")
+        let root = "target/qa-rgba-bounds-${pid}-${nonce}"
+        std.sys.Fs.make_dir_all(root)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+        let out = std.path.join_in(std.path.host_flavor(), root, "bad.png")
+        // 0x8000_0000 * 0x8000_0000 = 2^62; (n * 4) mod 2^64 = 0.
+        let rejected_wrap = try {
+            qa_save_rgba_png(out, 0x8000_0000u32, 0x8000_0000u32, [])?
+            false
+        } catch { Error { .. } => true }
+        assert rejected_wrap
+        assert !(std.sys.Fs.exists(out)?)
+        let odd: Vec<u8> = Vec.filled(5, 0u8)
+        let rejected_odd = try {
+            qa_save_rgba_png(out, 1u32, 1u32, odd.view_of())?
+            false
+        } catch { Error { .. } => true }
+        assert rejected_odd
+        assert !(std.sys.Fs.exists(out)?)
+    }
+}
+
+test "qa.cli: --frames sorts unpadded filenames naturally without u64 overflow" {
+    provide { std.sys.Stdio.Capture, std.sys.SystemFs, std.sys.SystemEnv, Host } {
+        let (pid, nonce) = std.sys.Fs.temp_seed("qa-nat")
+        let root = "target/qa-nat-test-${pid}-${nonce}"
+        let flavor = std.path.host_flavor()
+        let unpadded = std.path.join_in(flavor, root, "frames")
+        let padded = std.path.join_in(flavor, root, "padded")
+        std.sys.Fs.make_dir_all(unpadded)?
+        std.sys.Fs.make_dir_all(padded)?
+        defer { std.sys.Fs.remove_tree(root) ?? () }
+
+        // 18 frames: 0..2 gray, 3..17 black (15-frame black tail).
+        // Under lexical sort f2.png lands after f17.png and splits the tail into 8 + 7.
+        for i in 0..18u64 {
+            let v: u8 = if i < 3u64 { 128u8 } else { 0u8 }
+            let pad_name = if i < 10u64 { "f0${i}.png" } else { "f${i}.png" }
+            save_rgb_png(
+                std.path.join_in(flavor, unpadded, "f${i}.png"),
+                bloodshot.measure.RgbImage.filled(4u32, 4u32, v, v, v),
+            )?
+            save_rgb_png(
+                std.path.join_in(flavor, padded, pad_name),
+                bloodshot.measure.RgbImage.filled(4u32, 4u32, v, v, v),
+            )?
+        }
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_pad = run_qa_args(["--frames", padded.clone(), "--strict-health", "--json"])
+        let out_pad = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let j_pad = std.json.decode<std.json.Value>(out_pad)?
+        assert rc_pad == 1u8
+        assert j_pad.get("passed")? == std.json.Value.Bool { value: false }
+        assert out_pad.contains("\"black_tail_frames\":15,")
+        assert j_pad.get("picture")?.get("black_tail_warn")? == std.json.Value.Bool { value: true }
+
+        std.sys.Stdio.Capture.clear_stdout()
+        std.sys.Stdio.Capture.clear_stderr()
+        let rc_un = run_qa_args(["--frames", unpadded.clone(), "--strict-health", "--json"])
+        let out_un = std.sys.Stdio.Capture.stdout_text() ?? ""
+        let j_un = std.json.decode<std.json.Value>(out_un)?
+        assert rc_un == 1u8
+        assert j_un.get("passed")? == std.json.Value.Bool { value: false }
+        assert out_un.contains("\"black_tail_frames\":15,")
+        assert j_un.get("picture")?.get("black_tail_warn")? == std.json.Value.Bool { value: true }
+        assert out_un == out_pad
+
+        // Natural-sort edge cases: multi-digit, leading-zero tie-break, multi-number, and 30-digit runs.
+        let mixed_dir = std.path.join_in(flavor, root, "mixed")
+        std.sys.Fs.make_dir_all(mixed_dir)?
+        let mixed: [str; 13] = [
+            "f100.png", "f10.png", "f2.png", "f1.png", "f01.png", "f0.png",
+            "shot10_f2.png", "shot2_f10.png", "shot2_f2.png",
+            "big100000000000000000000000000001.png",
+            "big99999999999999999999999999999.png",
+            "big100000000000000000000000000000.png",
+            "big000000000000000000000000000002.png",
+        ]
+        for i in 0..mixed.len() {
+            save_rgb_png(
+                std.path.join_in(flavor, mixed_dir, mixed[i]),
+                bloodshot.measure.RgbImage.filled(2u32, 2u32, 0u8, 0u8, 0u8),
+            )?
+        }
+        let got: Vec<str> = []
+        collect_frame_dir(mixed_dir, mut got)?
+        let want: [str; 13] = [
+            "big000000000000000000000000000002.png",
+            "big99999999999999999999999999999.png",
+            "big100000000000000000000000000000.png",
+            "big100000000000000000000000000001.png",
+            "f0.png", "f01.png", "f1.png", "f2.png", "f10.png", "f100.png",
+            "shot2_f2.png", "shot2_f10.png", "shot10_f2.png",
+        ]
+        assert got.len() == want.len()
+        for i in 0..want.len() {
+            assert img_basename(got[i]) == want[i]
+        }
     }
 }

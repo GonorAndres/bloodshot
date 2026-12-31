@@ -16,7 +16,11 @@
 #import <ImageIO/ImageIO.h>
 
 #import "media_shared.h"
+#include "linear_exr.h"
 
+#if defined(__ARM_NEON)
+#include <arm_neon.h>
+#endif
 #include <math.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -77,21 +81,18 @@ static uint64_t image_store_slot(uint8_t *rgba, size_t w, size_t h, uint64_t *me
 
 // ImageIO stops reading PNG metadata at IDAT. Some writers put eXIf between
 // IDAT and IEND. Move just that chunk (including its CRC) in memory for ImageIO.
-static NSData *png_metadata_first(NSData *data, bool *tagged_rgba8) {
+static NSData *png_metadata_first(NSData *data, bool *is_rgba8) {
     const uint8_t *bytes = data.bytes;
     if (data.length < 8 || memcmp(bytes, "\x89PNG\r\n\x1a\n", 8)) return data;
-    // ImageIO can expand indexed PNGs to RGBA and infer sRGB from gamma alone.
-    // Only consider a truecolor + alpha IHDR with an explicit color tag.
-    const bool rgba8 = data.length >= 26 && !memcmp(bytes + 12, "IHDR", 4) && bytes[24] == 8 && bytes[25] == 6;
+    // ImageIO can expand indexed PNGs to RGBA; only offer the direct straight-alpha
+    // copy path for a truecolor + alpha 8-bit IHDR (png_straight_srgb checks color space).
+    *is_rgba8 = data.length >= 26 && !memcmp(bytes + 12, "IHDR", 4) && bytes[24] == 8 && bytes[25] == 6;
     size_t first = 0;
     for (size_t pos = 8; pos + 12 <= data.length;) {
         uint32_t length;
         memcpy(&length, bytes + pos, 4);
         const size_t next = pos + 12 + CFSwapInt32BigToHost(length);
         if (next > data.length) return nil;
-        if (rgba8 && !first && (!memcmp(bytes + pos + 4, "sRGB", 4) || !memcmp(bytes + pos + 4, "iCCP", 4))) {
-            *tagged_rgba8 = true;
-        }
         if (!first && !memcmp(bytes + pos + 4, "IDAT", 4)) first = pos;
         if (first && !memcmp(bytes + pos + 4, "eXIf", 4)) {
             NSMutableData *ordered = [NSMutableData dataWithCapacity:data.length];
@@ -122,11 +123,13 @@ static CGAffineTransform image_transform(uint32_t orientation, CGFloat w, CGFloa
     }
 }
 
-// Check the actual decoded profile and packed RGBA byte order before copying provider bytes.
-static bool png_straight_srgb(CGImageRef image, NSDictionary *props) {
+// Check the decoded color space and packed RGBA byte order before copying provider bytes.
+// Untagged RGBA8 PNGs also resolve to kCGColorSpaceSRGB without kCGImagePropertyProfileName;
+// non-sRGB profiles (linear/custom gAMA, BT.709, Display P3) stay on the CGContext path.
+static bool png_straight_srgb(CGImageRef image) {
     CGColorSpaceRef space = CGImageGetColorSpace(image);
     CFStringRef name = space ? CGColorSpaceGetName(space) : NULL;
-    if (!props[(NSString *)kCGImagePropertyProfileName] || !name || !CFEqual(name, kCGColorSpaceSRGB)) return false;
+    if (!name || !CFEqual(name, kCGColorSpaceSRGB)) return false;
 
     const uint32_t layout = CGImageGetBitmapInfo(image);
     return CGImageGetBitsPerComponent(image) == 8 && CGImageGetBitsPerPixel(image) == 32 &&
@@ -172,7 +175,7 @@ static bool image_props_dims_ok(CFDictionaryRef props, size_t *out_w, size_t *ou
 }
 
 static CGImageRef image_decode(CGImageSourceRef src, NSData *data, uint32_t *orientation,
-                               NSData **straight, bool material) {
+                               NSData **straight, bool material, size_t maxPixels) {
     NSString *type = (__bridge NSString *)CGImageSourceGetType(src);
     const bool png = [type isEqualToString:@"public.png"];
     const bool jpeg = [type isEqualToString:@"public.jpeg"];
@@ -191,8 +194,8 @@ static CGImageRef image_decode(CGImageSourceRef src, NSData *data, uint32_t *ori
         return NULL;
     }
     size_t w = 0, h = 0;
-    if (!image_props_dims_ok((__bridge CFDictionaryRef)props, &w, &h)) {
-        bs_media_set_error("invalid image size: expected 1..16384 per side and at most 67108864 pixels");
+    if (!image_props_dims_ok((__bridge CFDictionaryRef)props, &w, &h) || w * h > maxPixels) {
+        bs_media_set_error("invalid image size: side or pixel limit exceeded");
         return NULL;
     }
 
@@ -213,7 +216,7 @@ static CGImageRef image_decode(CGImageSourceRef src, NSData *data, uint32_t *ori
             bs_media_set_error("invalid PNG pixel data");
             return NULL;
         }
-        if (straight && (material || (*orientation <= 1 && png_straight_srgb(image, props) &&
+        if (straight && (material || (*orientation <= 1 && png_straight_srgb(image) &&
             CGImageGetBytesPerRow(image) == w * 4 && pixels.length == w * h * 4))) {
             *straight = pixels;
         }
@@ -266,6 +269,68 @@ static bool material_copy_raw(CGImageRef img, NSData *provider, size_t w, size_t
     const uint8_t *src = data.bytes;
     if (bpc == 8u && comps == 3u && has_alpha) {
         for (size_t y = 0; y < h; y++) memcpy(rgba + y * w * 4u, src + y * bpr, w * 4u);
+        return true;
+    }
+    if (bpc == 8u && comps == 3u && skip_last) {
+        for (size_t y = 0; y < h; y++) {
+            const uint8_t *row = src + y * bpr;
+            uint8_t *dst = rgba + y * w * 4u;
+            size_t x = 0u;
+#if defined(__ARM_NEON)
+            const uint8x16_t alpha = vdupq_n_u8(255u);
+            for (; x + 16u <= w; x += 16u) {
+                uint8x16x4_t px = vld4q_u8(row + x * 4u);
+                px.val[3] = alpha;
+                vst4q_u8(dst + x * 4u, px);
+            }
+#endif
+            for (; x < w; x++) {
+                dst[4u * x] = row[4u * x];
+                dst[4u * x + 1u] = row[4u * x + 1u];
+                dst[4u * x + 2u] = row[4u * x + 2u];
+                dst[4u * x + 3u] = 255u;
+            }
+        }
+        return true;
+    }
+    if (bpc == 8u && !has_alpha && !skip_last && (comps == 3u || comps == 1u)) {
+        for (size_t y = 0; y < h; y++) {
+            const uint8_t *row = src + y * bpr;
+            uint8_t *dst = rgba + y * w * 4u;
+            size_t x = 0u;
+#if defined(__ARM_NEON)
+            const uint8x16_t alpha = vdupq_n_u8(255u);
+            if (comps == 3u) {
+                for (; x + 16u <= w; x += 16u) {
+                    const uint8x16x3_t rgb = vld3q_u8(row + x * 3u);
+                    const uint8x16x4_t out = {{ rgb.val[0], rgb.val[1], rgb.val[2], alpha }};
+                    vst4q_u8(dst + x * 4u, out);
+                }
+            } else {
+                for (; x + 16u <= w; x += 16u) {
+                    const uint8x16_t g = vld1q_u8(row + x);
+                    const uint8x16x4_t out = {{ g, g, g, alpha }};
+                    vst4q_u8(dst + x * 4u, out);
+                }
+            }
+#endif
+            if (comps == 3u) {
+                for (; x < w; x++) {
+                    dst[4u * x] = row[3u * x];
+                    dst[4u * x + 1u] = row[3u * x + 1u];
+                    dst[4u * x + 2u] = row[3u * x + 2u];
+                    dst[4u * x + 3u] = 255u;
+                }
+            } else {
+                for (; x < w; x++) {
+                    const uint8_t g = row[x];
+                    dst[4u * x] = g;
+                    dst[4u * x + 1u] = g;
+                    dst[4u * x + 2u] = g;
+                    dst[4u * x + 3u] = 255u;
+                }
+            }
+        }
         return true;
     }
     for (size_t y = 0; y < h; y++) {
@@ -415,6 +480,28 @@ static uint8_t *image_pixels(CGImageRef img, uint32_t orientation, NSData *strai
     return rgba;
 }
 
+bool bs_image_peek_embedded(const void *bytes, size_t length, size_t *w, size_t *h) {
+    if (!bytes || !length || length > (size_t)INTPTR_MAX || !w || !h) return false;
+    @autoreleasepool {
+        CFDataRef cf = CFDataCreateWithBytesNoCopy(NULL, bytes, (CFIndex)length, kCFAllocatorNull);
+        if (!cf) return false;
+        CGImageSourceRef src = CGImageSourceCreateWithData(cf, NULL);
+        CFRelease(cf);
+        if (!src) return false;
+        CFStringRef type = CGImageSourceGetType(src);
+        const bool allowed = type && (CFEqual(type, CFSTR("public.png")) || CFEqual(type, CFSTR("public.jpeg")));
+        bool ok = false;
+        if (allowed) {
+            NSDictionary *opts = @{ (NSString *)kCGImageSourceShouldCache: @NO };
+            CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, (__bridge CFDictionaryRef)opts);
+            ok = image_props_dims_ok(props, w, h);
+            if (props) CFRelease(props);
+        }
+        CFRelease(src);
+        return ok;
+    }
+}
+
 uint8_t *bs_image_decode_embedded(const void *bytes, size_t length, size_t *w, size_t *h) {
     if (!bytes || !length || length > (size_t)INTPTR_MAX || !w || !h) return NULL;
     @autoreleasepool {
@@ -427,9 +514,66 @@ uint8_t *bs_image_decode_embedded(const void *bytes, size_t length, size_t *w, s
         const bool allowed = type && (CFEqual(type, CFSTR("public.png")) || CFEqual(type, CFSTR("public.jpeg")));
         uint32_t orientation = 1;
         NSData *provider = nil;
-        CGImageRef img = allowed ? image_decode(src, data, &orientation, &provider, true) : NULL;
+        CGImageRef img = allowed ? image_decode(src, data, &orientation, &provider, true, BS_IMAGE_PIXELS) : NULL;
         CFRelease(src);
         return img ? image_pixels(img, 1, provider, true, w, h) : NULL;
+    }
+}
+
+// Decode a PNG (8- or 16-bit, preserving alpha) or JPEG into associated
+// linear-sRGB RGBA16F with EXIF orientation applied. Caller frees *out_px.
+bool bs_image_decode_linear_rgba16f(const char *path, BsHalf **out_px,
+                                    uint32_t *out_w, uint32_t *out_h,
+                                    char *err, size_t cap) {
+    if (!path || !out_px || !out_w || !out_h) {
+        bs_err_set(err, cap, "invalid image decode arguments");
+        return false;
+    }
+    @autoreleasepool {
+        NSString *nsPath = [NSString stringWithUTF8String:path];
+        struct stat file;
+        if (!nsPath || stat(nsPath.fileSystemRepresentation, &file) || !S_ISREG(file.st_mode) ||
+            file.st_size <= 0 || file.st_size > BS_IMAGE_FILE_BYTES) {
+            bs_err_set(err, cap, "expected a nonempty local image file of at most 128 MiB");
+            return false;
+        }
+        NSData *data = [NSData dataWithContentsOfFile:nsPath options:NSDataReadingMappedIfSafe error:NULL];
+        bool is_rgba8 = false;
+        if (data.length <= BS_IMAGE_FILE_BYTES) data = png_metadata_first(data, &is_rgba8);
+        CGImageSourceRef src = data.length && data.length <= BS_IMAGE_FILE_BYTES
+            ? CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL) : NULL;
+        if (!src) { bs_err_set(err, cap, "could not read image data"); return false; }
+        CFStringRef type = CGImageSourceGetType(src);
+        const bool allowed = type && (CFEqual(type, CFSTR("public.png")) || CFEqual(type, CFSTR("public.jpeg")));
+        uint32_t orientation = 1;
+        CGImageRef img = allowed ? image_decode(src, data, &orientation, NULL, false, 33554432u) : NULL;
+        CFRelease(src);
+        if (!img) { bs_err_set(err, cap, "invalid, truncated or unsupported PNG or JPEG frame"); return false; }
+        const size_t rawW = CGImageGetWidth(img), rawH = CGImageGetHeight(img);
+        const bool swap = orientation >= 5u && orientation <= 8u;
+        const size_t w = swap ? rawH : rawW, h = swap ? rawW : rawH;
+        BsHalf *px = (BsHalf *)calloc(w * h, 4u * sizeof(BsHalf));
+        CGColorSpaceRef cs = px ? CGColorSpaceCreateWithName(kCGColorSpaceLinearSRGB) : NULL;
+        const CGBitmapInfo bi = (CGBitmapInfo)(kCGBitmapFloatComponents |
+                                               kCGBitmapByteOrder16Little |
+                                               kCGImageAlphaPremultipliedLast);
+        CGContextRef ctx = cs ? CGBitmapContextCreate(px, w, h, 16, w * 8u, cs, bi) : NULL;
+        if (cs) CGColorSpaceRelease(cs);
+        if (!ctx) {
+            free(px);
+            CGImageRelease(img);
+            bs_err_set(err, cap, "cannot create linear RGBA16F image context");
+            return false;
+        }
+        CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+        CGContextConcatCTM(ctx, image_transform(orientation, rawW, rawH));
+        CGContextDrawImage(ctx, CGRectMake(0.0, 0.0, (CGFloat)rawW, (CGFloat)rawH), img);
+        CGContextRelease(ctx);
+        CGImageRelease(img);
+        *out_px = px;
+        *out_w = (uint32_t)w;
+        *out_h = (uint32_t)h;
+        return true;
     }
 }
 
@@ -461,8 +605,8 @@ BLOODSHOT_EXPORT uint64_t bloodshot_image_open_slice(
             return 0uLL;
         }
         NSData *data = [NSData dataWithContentsOfFile:nsPath options:NSDataReadingMappedIfSafe error:NULL];
-        bool tagged_rgba8 = false;
-        if (data.length <= BS_IMAGE_FILE_BYTES) data = png_metadata_first(data, &tagged_rgba8);
+        bool is_rgba8 = false;
+        if (data.length <= BS_IMAGE_FILE_BYTES) data = png_metadata_first(data, &is_rgba8);
         CGImageSourceRef src = data.length && data.length <= BS_IMAGE_FILE_BYTES
             ? CGImageSourceCreateWithData((__bridge CFDataRef)data, NULL) : NULL;
         if (!src) {
@@ -471,7 +615,7 @@ BLOODSHOT_EXPORT uint64_t bloodshot_image_open_slice(
         }
         uint32_t orientation = 1;
         NSData *straight = nil;
-        CGImageRef img = image_decode(src, data, &orientation, tagged_rgba8 ? &straight : NULL, false);
+        CGImageRef img = image_decode(src, data, &orientation, is_rgba8 ? &straight : NULL, false, BS_IMAGE_PIXELS);
         CFRelease(src);
         if (!img) return 0uLL;
 

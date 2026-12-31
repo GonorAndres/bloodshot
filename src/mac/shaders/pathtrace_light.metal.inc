@@ -8,38 +8,11 @@ float3 point_flux(device const Object &light,float3 outgoing,float distance2,dev
 // and in-scattering events. The image lives on the unit focal plane.
 float3 emitted(device const Object &lamp, float3 p, float3 outgoing, device const MapBank &bank, float angular) {
     if (studio_backface(lamp, outgoing)) return 0;
-    if (lamp.finish.w == 5) {
-        float z = dot(lamp.z.xyz,outgoing);
-        if (z <= lamp.cone.y) return 0;
-        float beam = smoothstep(lamp.cone.y,lamp.cone.x,z);
-        float3 lx = normalize(lamp.x.xyz), ly = normalize(lamp.y.xyz);
-        float invZ = 1.f/z;
-        float2 uv = float2(dot(lx,outgoing),dot(ly,outgoing))*invZ;
-        if (lamp.cone.z > 0) {
-            float ex = min(.012f, lamp.cone.z*.1f);
-            beam *= 1-smoothstep(lamp.cone.z-ex,lamp.cone.z,abs(uv.x));
-        }
-        if (lamp.cone.w > 0) {
-            float ey = min(.012f, lamp.cone.w*.1f);
-            beam *= 1-smoothstep(lamp.cone.w-ey,lamp.cone.w,abs(uv.y));
-        }
-        if (beam <= 0) return 0;
-        if (lamp.lamp.y > 0) {
-            float radius = sqrt(1-sq(lamp.cone.y))/lamp.cone.y;
-            // Differentiate the pinhole projection, including its 1/z.
-            // A photon supplies the solid angle of its launch stratum;
-            // eye-side transport supplies the receiver's angular width.
-            float2 scale=float2(.5f,-.5f)/radius;
-            float3 dx=basis_x(outgoing), dy=cross(outgoing,dx);
-            float3 u=lx-uv.x*lamp.z.xyz;
-            float3 v=ly-uv.y*lamp.z.xyz;
-            float2 rate=scale*(angular*invZ);
-            MapUV mask={.5f+scale*uv,rate*float2(dot(u,dx),dot(v,dx)),rate*float2(dot(u,dy),dot(v,dy))};
-            beam*=image_map(bank,lamp.lamp.y,mask,false).r;
-        }
-        return lamp.emit.rgb*beam;
+    if (has_spot_lights && lamp.finish.w == 5) {
+        float beam = spot_beam_gain(lamp, outgoing, bank, angular);
+        return beam > 0 ? lamp.emit.rgb*beam : 0;
     }
-    if (lamp.finish.w != 3 && lamp.finish.w != 7) return lamp.emit.rgb;
+    if (!has_soft_panels || (lamp.finish.w != 3 && lamp.finish.w != 7)) return lamp.emit.rgb;
     float3 d = p-lamp.origin.xyz;
     float2 uv = float2(dot(d,lamp.nx.xyz),dot(d,lamp.ny.xyz));
     float2 window = cos(clamp(uv,-.5f,.5f)*pi);
@@ -57,17 +30,18 @@ float3 pane_dust(World scene,device const Object *objects,device const MapBank &
     for (uint j=0;j<uint(cam.limits.y);++j) {
         device const Object &lamp=objects[j];
         if (lamp.lamp.x<=0 || lamp.finish.w==4 || lamp.finish.w==6) continue;
-        float3 point=lamp.origin.xyz+(xy.x-.5f)*lamp.x.xyz+(xy.y-.5f)*lamp.y.xyz;
+        bool isPoint=lamp.finish.w==8;
+        float3 point=isPoint ? lamp.origin.xyz : lamp.origin.xyz+(xy.x-.5f)*lamp.x.xyz+(xy.y-.5f)*lamp.y.xyz;
         float3 start=dot(point-p,n)>0 ? ray_origin(p,n) : ray_origin(p-thick*n,-n);
         float3 delta=point-start;
         float dd=dot(delta,delta);
         if (dd<=1e-9f) continue;
         float invDist=rsqrt(dd);
         float3 l=delta*invDist;
-        float omega=min(2*pi,abs(dot(lamp.z.xyz,l))*lamp.nx.w/dd);
-        float3 light=emitted(lamp,point,-l,bank,width*invDist);
-        if (peak(light)<=0) continue;
-        sum+=visibility(scene,objects,bank,start,l,dd*invDist,time,0,lamp_ignore(lamp))*light*(omega*lamp.lamp.x);
+        float3 flux=isPoint ? point_flux(lamp,-l,dd,bank)
+                            : emitted(lamp,point,-l,bank,width*invDist)*min(2*pi,abs(dot(lamp.z.xyz,l))*lamp.nx.w/dd);
+        if (peak(flux)<=0) continue;
+        sum+=visibility(scene,objects,bank,start,l,dd*invDist,time,0,lamp_ignore(lamp))*flux*lamp.lamp.x;
     }
     return sum*(.25f/pi);
 }
@@ -120,6 +94,13 @@ struct AeMemo {
     bool clip, valid;
 };
 
+#if !BS_SURFACE_ONLY
+inline bool ae_memo_eligible(constant AetherUni &au) {
+    return au.micro.z > 0.f ||
+           (int(au.mode.x + 0.5f) == 2 && (uint(au.mode.y) & (32u | 64u | 256u)) == 32u &&
+            au.ext.look0.x > 0.5f);
+}
+#endif
 inline bool ae36_near(float3 o, float3 d, float t, float angle) {
     float3 delta = o + t*d;
     return dot(delta,delta) <= sq(angle*t);
@@ -214,8 +195,16 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
             uint vseed = seed ^ (s * 0x85ebca6bu) ^ (i * 0x27d4eb2fu) ^ 0x517cc1b7u;
             // A whole-steam memo cannot represent the order or attenuated
             // sources along a cold chord. Misses still take the original path.
-            if (!q.mask && !depth && !i && memo!=nullptr && volHit!=nullptr && (uint(aether.mode.y)&64u)==0u && plume_count(bank)<=1u && aether.micro.z>0.f && !atPane) {
-                float2 chord = air_chord(cam,r.origin,r.direction,INFINITY);
+            if (!q.mask && !depth && !i && memo!=nullptr && volHit!=nullptr && (uint(aether.mode.y)&64u)==0u && plume_count(bank)<=1u && ae_memo_eligible(aether) && !atPane) {
+                float2 chord;
+                if (plume_count(bank) == 1u) {
+                    device const PlumeGpuDesc &pd0 = plume_table(bank)->slot[0];
+                    chord = pd0.activeCenter.w > 0.5f
+                        ? ae_box_chord(pd0.center.xyz, pd0.extent.xyz, r.origin, r.direction, INFINITY)
+                        : float2(0.f);
+                } else {
+                    chord = air_chord(cam, r.origin, r.direction, INFINITY);
+                }
                 float stop = min(end,chord.y);
                 if (stop>chord.x) {
                     bool clip = end<chord.y;
@@ -234,14 +223,18 @@ void pass_panes(World scene,device const Object *objects,TieTable order,thread r
                     }
                 }
             } else if (!depth || pdf==0) {
-                thermal_segment(scene,objects,bank,q,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,cam,r,end,time,u,vseed,
-                                weight,volume,mx,pitch,(!depth && !i) ? volHit : nullptr);
+                if (has_thermal && plume_count(bank) > 1u)
+                    thermal_segment_multi(scene,objects,bank,q,hot,soot,sootDir,aether,cam,r,end,time,u,vseed,
+                                          weight,volume,pitch,(!depth && !i) ? volHit : nullptr,mx.lut,depth>0u);
+                else
+                    thermal_segment(scene,objects,bank,q,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,cam,r,end,time,u,vseed,
+                                    weight,volume,mx,pitch,(!depth && !i) ? volHit : nullptr,depth>0u);
             } else if (any(mirrorShare>0)) {
                 float3 reflected=0;
                 thermal_segment(scene,objects,bank,q,hot,soot,sootDir,majorant,r5Ord,r5Lut,aether,cam,r,end,time,u,vseed,
-                                weight,reflected,mx,pitch);
+                                weight,reflected,mx,pitch,nullptr,true);
                 volume+=mirrorShare*reflected;
-            } else weight*=thermal_shadow_all(bank,hot,cam,r.origin,r.direction,end,time,u);
+            } else weight*=thermal_shadow_all(bank,hot,cam,r.origin,r.direction,end,time,u,nullptr,0u,false,aether.ext.look1.w);
             if (preVol > 1.e-8f) { float postVol = lum(weight); if (postVol < preVol) *volTr *= saturate(postVol / preVol); }
         }
         if (has_cryo && !scatter) weight*=exp(-cryo_tau(cold,r.origin,r.direction,end));
@@ -413,6 +406,7 @@ float3 sky_radiance(constant Camera &cam, float3 dir) {
 }
 float3 distant_disk(device const Object *objects, uint count, float3 dir, float pdf, uint explicitSun,
                     bool skipCaustic = false, thread LightGroups *lg = nullptr, float3 lgScale = float3(0)) {
+    if (!has_dir_lights) return float3(0.f);
     float3 sky=0;
     for (uint j=0;j<count;++j) {
         if (pdf>0 && j+1==explicitSun) continue;
