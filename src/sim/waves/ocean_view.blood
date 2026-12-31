@@ -330,7 +330,7 @@ priv struct OceanMapOut {
 @inline priv fn OceanViewBake.eval_vert(
     proj: OceanProjector, row: OceanProjRow, tiles: [OceanLeanTile],
     sol: OceanOpticsSolver, hist: OceanFoamHistory, foam: OceanFoam,
-    coast: OceanCoast, cctx: OceanCoastCtx,
+    coast: OceanCoast, cctx: OceanCoastContext,
     eye: V3, su: f64, sv: f64, du: f64,
 ) -> OceanVertOut {
     let pt = ocean_proj_point(proj, row, su, du)
@@ -352,7 +352,7 @@ priv struct OceanMapOut {
     proj: OceanProjector, row: OceanProjRow, tiles: [OceanLeanTile], close_tiles: [OceanLeanTile],
     verts: [OceanVertOut], gx: u64, gz: u64,
     hist: OceanFoamHistory, lace: OceanFoamLace, mss_cap: f32, eye: V3,
-    coast: OceanCoast, cctx: OceanCoastCtx, cctx_close: OceanCoastCtx,
+    coast: OceanCoast, cctx: OceanCoastContext, cctx_close: OceanCoastContext,
     su: f64, sv: f64, du: f64,
 ) -> OceanMapOut {
     let pt = ocean_proj_point(proj, row, su, du)
@@ -487,7 +487,7 @@ priv fn OceanViewBake.eval_tiles(
 
 priv fn OceanViewBake.eval_close_positions(
     proj: OceanProjector, close_tiles: [OceanLeanTile], gx: u64, gz: u64, workers: u64,
-    coast: OceanCoast, cctx_close: OceanCoastCtx,
+    coast: OceanCoast, cctx_close: OceanCoastContext,
 ) -> Vec<V3> needs { std.tasks.Tasks } {
     if close_tiles.len == 0u64 { return [] }
     let (nv, du_g, dv_g) = (gx * gz, 1.0 / (gx - 1u64).to_f64(), 1.0 / (gz - 1u64).to_f64())
@@ -556,10 +556,10 @@ priv fn ocean_bake_view_impl(
     let sol = ocean_optics_new(optics, slices.view_of(), hs_m)
     let hist = ocean_foam_bake_history(o, t, proj, view.map_x, view.map_z, foam)
     let lace = ocean_foam_lace_new(foam, o.wind_dir_rad)
-    let cctx = if use_coast { ocean_coast_ctx(o, coast, t, hs_m.to_f32()) } else { OceanCoastCtx {} }
+    let cctx = if use_coast { ocean_coast_ctx(o, coast, t, hs_m.to_f32()) } else { OceanCoastContext {} }
     let cctx_close = if use_coast && view.shutter_s > 0.0 {
         ocean_coast_ctx(o, coast, t + view.shutter_s.to_f64(), hs_m.to_f32())
-    } else { OceanCoastCtx {} }
+    } else { OceanCoastContext {} }
 
     let (gx, gz) = (view.grid_x.to_u64(), view.grid_z.to_u64())
     let (nv, du_g, dv_g) = (gx * gz, 1.0 / (gx - 1u64).to_f64(), 1.0 / (gz - 1u64).to_f64())

@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
-# Install the pinned Blood 0.0.26 compiler, standard library, and consolidated workspace
+# Install the pinned Blood 0.0.28 compiler, standard library, and consolidated workspace
 # packages directly from anomalyco/blood GitHub Releases (no custom bundle required).
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-VER="0.0.26"
+VER="0.0.28"
 BLOOD_SHA="$(tr -d '[:space:]' < "$ROOT/scripts/BLOOD_SHA")"
 # Keep in sync with bloodPkg.source.sha256 in thorn.js and $BloodSrcSha256 in scripts/windows-setup.ps1.
-EXPECTED_SRC_SHA256="36fb208d58bd6f8c749ca3d540fd16a3fa39a9d50f78456350c7fe72bf13f6ac"
+EXPECTED_SRC_SHA256="b5b87eea7f4be87bf54194b66977b2acbd07c45679f7fc3d77572fec9adc9804"
 REV="${VER}-${BLOOD_SHA:0:9}"
 TAG="v${VER}"
 REPO="${BLOODSHOT_TOOLCHAIN_REPO:-anomalyco/blood}"
@@ -32,15 +32,15 @@ STD_REL="bin/std-store"
 case "$(uname -sm)" in
   "Darwin arm64")
     HOST=macos-arm64
-    EXPECTED_SHA256="d057a989731a975d68da322a5cee546b72dff5a0553ae9a7df0bf3cdbe2bf028"
+    EXPECTED_SHA256="67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1"
     ;;
   "Linux x86_64")
     HOST=linux-x86_64
-    EXPECTED_SHA256="48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6"
+    EXPECTED_SHA256="6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b"
     ;;
   "Linux aarch64")
     HOST=linux-arm64
-    EXPECTED_SHA256="5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870"
+    EXPECTED_SHA256="657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce"
     ;;
   MINGW*\ x86_64|MSYS*\ x86_64|CYGWIN*\ x86_64)
     HOST=windows-x86_64
@@ -48,7 +48,7 @@ case "$(uname -sm)" in
     ARCHIVE_EXT="zip"
     BIN_NAME="blood.exe"
     STD_REL="share/blood/std-store"
-    EXPECTED_SHA256="99ce754484151e748bb0a02d67c5e2889c25ba56f1b1a805a28bc4d96d3f3cbb"
+    EXPECTED_SHA256="096ab95093b94792736121437f43f5eed7a240d14030196c126db79dd1f6aa0b"
     ;;
   *)
     printf 'install-toolchain.sh: no bundle for %s; see docs/setup.md for supported platforms\n' "$(uname -sm)" >&2

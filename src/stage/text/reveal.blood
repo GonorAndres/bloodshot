@@ -328,7 +328,7 @@ pub fn draw_text_reveal_at(
     // tightly kerned faces, or it overflows and truncates.
     let kerned_w = if has_total { ui.nonneg_f32(w) } else { 0.0 }
     let full_w = std.num.max<f32>(kerned_w, text_w(spec.text, tb.pt, tb.face)) + 2.0
-    let ctx = RevealCtx {
+    let ctx = RevealContext {
         x: ax.left(w)
         y: ay.top(tb) + juice.dy(t_ns)
         w

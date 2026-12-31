@@ -147,7 +147,7 @@ priv fn auto_key_speed(keys: [KeyKnot], i: u64) -> f64 {
 }
 
 @derive(Copy)
-priv struct KeySpanCtx {
+priv struct KeySpanContext {
     dt: f64
     delta: f64
     spatial: bool
@@ -155,7 +155,7 @@ priv struct KeySpanCtx {
 
 /// (fraction of the time span, change in property units). Keep the latter absolute: a
 /// scalar can leave and return to the same value, which a normalized Ease cannot encode.
-priv fn key_handle(keys: [KeyKnot], i: u64, entering: bool, span: KeySpanCtx) -> (f64, f64) {
+priv fn key_handle(keys: [KeyKnot], i: u64, entering: bool, span: KeySpanContext) -> (f64, f64) {
     let dt = span.dt
     let delta = span.delta
     let spatial = span.spatial
@@ -192,7 +192,7 @@ pub fn KeyClock.compile(keys: [KeyKnot], spatial: bool) -> KeyClock {
         } else if start.roving || end.roving || (start.ease is KeyEase.Linear && (end.ease is KeyEase.Linear || end.ease is KeyEase.Hold)) {
             curves.push(KeyCurve.Linear)
         } else {
-            let span = KeySpanCtx { dt: key_seconds(start, end), delta: end.delta, spatial }
+            let span = KeySpanContext { dt: key_seconds(start, end), delta: end.delta, spatial }
             let left = key_handle(keys, i - 1, false, span)
             let right = key_handle(keys, i, true, span)
             curves.push(KeyCurve.Cubic { a: left.0, rise: left.1, b: right.0, fall: right.1 })

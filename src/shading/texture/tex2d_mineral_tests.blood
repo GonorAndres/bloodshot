@@ -317,7 +317,7 @@ test "bloodshot.mineral: cracks follow every border between cells" {
 }
 
 test "bloodshot.mineral: pores and gas bubbles end in their own outline, not in a straight cut" {
-    let c = MineralCtx {
+    let c = MineralContext {
         kind: .Limestone, px: 2048u32, inv_px: 1.0f32 / 2048.0f32, size_m: 0.9f32, texel_m: 0.9f32 / 2048.0f32, nyq: 983.0f32
         age: 0.35f32, seed: 1u32, tint_r: 1.0f32, tint_g: 1.0f32, tint_b: 1.0f32
     }

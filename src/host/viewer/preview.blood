@@ -366,7 +366,7 @@ priv fn pv_poll_ms(playing: bool, dirty: bool, orbit: OrbitState, drag: PreviewD
 priv enum PreviewKeyAction { Idle, Quit, SaveStill, ExportReview }
 
 @derive(Copy)
-priv struct PreviewKeyCtx {
+priv struct PreviewKeyContext {
     fps: Fps
     total_frames: u64
     has_3d: bool
@@ -389,7 +389,7 @@ priv struct PreviewKeyState {
 priv fn pv_handle_key(
     e: ui.engine.HostEvent,
     beats: [Beat],
-    ctx: PreviewKeyCtx,
+    ctx: PreviewKeyContext,
     mut st: PreviewKeyState,
 ) -> PreviewKeyAction {
     if st.ann.typing_note {
@@ -570,7 +570,7 @@ pub fn run_preview<Rig: Painter>(
                 continue
             }
             if e.kind == ui.engine.EV_KEY || e.kind == ui.engine.EV_TEXT {
-                let ctx = PreviewKeyCtx { fps: spec.fps, total_frames, has_3d, now_ev }
+                let ctx = PreviewKeyContext { fps: spec.fps, total_frames, has_3d, now_ev }
                 st.post_fresh = post.fresh
                 let act = pv_handle_key(e, scene.tl.beats.view_of(), ctx, mut st)
                 post.fresh = st.post_fresh

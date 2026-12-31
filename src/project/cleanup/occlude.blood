@@ -301,7 +301,7 @@ priv fn proj_occ_bind_letters(mut player: ProjPlayer, doc: PJson, media: [ProjMe
                     samples[j].indices.view_of(), raw.view_of(), group, labels_v.view_of(),
                     frame_j, separate, mut cov_in, mut prot.regions[j])?
             } catch {
-                ProjOclErr { message } => { failure = "frame ${frame_j}: ${message}" }
+                ProjOclError { message } => { failure = "frame ${frame_j}: ${message}" }
             }
             if failure.len() > 0u64 { return .Some(failure.clone()) }
             if separate { coverage[j] = move cov_in }
@@ -554,7 +554,7 @@ priv fn proj_occ_plan(doc: PJson, media: [ProjMediaMetadata], children: [ProjChi
             proj_ocl_protection(pjson_clone(t_final), t_src_json, w, h,
                 frames.view_of(), size_w, PROJ_OCC_MIN_KEEP, mut report)?
         } catch {
-            ProjOclErr { message } => {
+            ProjOclError { message } => {
                 fail proj_occ_reject(mut report, "target", "cannot measure letters: ${message}")
             }
             ProjError { code, field, message, extra } => {

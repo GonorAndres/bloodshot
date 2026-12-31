@@ -1,7 +1,7 @@
 # Vendored `pkg/ui` headers
 
 These 11 files are an unmodified, byte-for-byte snapshot of the native headers
-from `anomalyco/blood` `v0.0.26` (`5e39bf1df33b6f948a10ad29dc8060682bf0233d`,
+from `anomalyco/blood` `v0.0.28` (`c3b7430d145ebedb7248e0b92a86780d14c8c211`,
 MIT license) under `pkg/ui/`.
 
 They are vendored here so `bloodshot` can be fetched and compiled as a
