@@ -7,7 +7,7 @@
 namespace bloodshot.measure
 
 priv fn encode_png_forced(w: u32, h: u32, pixels: [u8], bpp: u64, color_type: u8) -> Vec<u8> {
-    bloodshot.encode_png_sub_fallback(w, h, pixels, bpp, color_type)
+    bloodshot.encode_png_sub_fallback(w, h, pixels, bpp, color_type) ?? []
 }
 
 priv fn fits_pkg_image(w: u32, h: u32, bpp: u64) -> bool {
@@ -139,6 +139,11 @@ test "measure_png: CRC-32, signature, chunks, and lossless compressed DEFLATE ro
     assert !fits_pkg_image(8192u32, 8192u32, 4u64)
     assert fits_pkg_image(8192u32, 8191u32, 4u64)
     assert fits_pkg_image(8192u32, 8192u32, 3u64)
+    // Overflow / out-of-range guards on the shared Sub-filtered fallback fail before allocating.
+    assert (try { bloodshot.encode_png_sub_fallback(1u32, 1u32, empty_px, 0u64, 6u8)? }).is_err()
+    assert (try { bloodshot.encode_png_sub_fallback(0x8000_0000u32, 1u32, empty_px, 4u64, 6u8)? }).is_err()
+    assert (try { bloodshot.encode_png_sub_fallback(2u32, 1u32, empty_px, std.u64.MAX, 6u8)? }).is_err()
+    assert (try { bloodshot.encode_png_sub_fallback(0x7FFF_FFFFu32, 0x7FFF_FFFFu32, empty_px, 4u64, 6u8)? }).is_err()
 }
 
 test "measure_png: pkg/image preserves straight-alpha RGB at alpha == 0 (8-bit and 16-bit)" {

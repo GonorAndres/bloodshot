@@ -113,7 +113,7 @@ priv fn FlashLimitFrame.expand_png16(move img: image.Image16) -> (Vec<u16>, Flas
 priv fn cli_1122_write_png16(
     out_path: str, width: u32, height: u32, layout: FlashLimitPngLayout, rgba16: [u16],
 ) needs { std.sys.Fs } fails { Error } {
-    let pixels = width.to_u64() * height.to_u64()
+    let wu = width.to_u64(); let hu = height.to_u64(); let pixels = wu * hu
     if layout == .Gray || layout == .GrayAlpha {
         let has_alpha = layout == .GrayAlpha
         let neutral = for i in 0..pixels {
@@ -121,6 +121,28 @@ priv fn cli_1122_write_png16(
             if rgba16[o] != rgba16[o + 1u64] || rgba16[o + 1u64] != rgba16[o + 2u64] { break false }
         } else { true }
         if neutral {
+            let bpp: u64 = if has_alpha { 4u64 } else { 2u64 }
+            // Preflight before allocating Vec<u16>: e.g. 8192x8192 Gray16+tRNS promotes to
+            // GrayAlpha16 (bpp = 4), whose 268,443,648 filtered bytes exceed pkg/image's 256 MiB cap.
+            if !fits_pkg_image_png(width, height, bpp) {
+                let (_, _, filtered_len) = validate_rgba16_dims(width, height, bpp)?
+                let filtered: Vec<u8> = Vec.with_capacity(filtered_len)
+                for y in 0..hu {
+                    filtered.push(0u8)
+                    let row = y * wu
+                    for x in 0..wu {
+                        let o = (row + x) * 4u64; let g = rgba16[o]
+                        filtered.push((g >> 8).to_u8()); filtered.push((g & 0xFFu16).to_u8())
+                        if has_alpha {
+                            let a = rgba16[o + 3u64]
+                            filtered.push((a >> 8).to_u8()); filtered.push((a & 0xFFu16).to_u8())
+                        }
+                    }
+                }
+                let bytes = finish_png_rgba16(width, height, filtered.view_of(), if has_alpha { 4u8 } else { 0u8 })
+                write_staged_png_bytes(bytes, out_path)?
+                return
+            }
             let ch: u64 = if has_alpha { 2u64 } else { 1u64 }
             let samples: Vec<u16> = Vec.with_capacity(pixels * ch)
             for i in 0..pixels {

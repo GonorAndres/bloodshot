@@ -134,6 +134,8 @@ priv fn glbe_unpack_bind(raw: f32, map_count: u64) -> GlbeBind fails { Error } {
 
 /// Matches `pkg/image/png/encode.blood`'s filtered-scanline ceiling (256 MiB).
 priv const PKG_IMAGE_PNG_MAX_RAW_BYTES: u64 = 268_435_456u64
+priv const PNG_FALLBACK_MAX_DIM: u32 = 0x7FFF_FFFFu32
+priv const PNG_FALLBACK_MAX_CHUNK: u64 = 0x7FFF_FFFFu64
 priv const PNG_FALLBACK_DEFLATE_LEVEL: u8 = 6u8
 
 priv fn push_png_fallback_chunk(mut out: Vec<u8>, tag: [u8; 4], payload: [u8]) {
@@ -161,10 +163,23 @@ pub fn fits_pkg_image_png(w: u32, h: u32, bpp: u64) -> bool {
 /// Minimal Sub-filtered (type 1) 8-bit PNG encoder shared with `bloodshot.measure` for cases
 /// `pkg/image.png.encode` does not cover: forced RGBA8 (color type 6) on all-opaque frames,
 /// zero-sized dimensions, and filtered scanline streams above 256 MiB (e.g. 8192x8192 RGBA8).
-pub fn encode_png_sub_fallback(w: u32, h: u32, pixels: [u8], bpp: u64, color_type: u8) -> Vec<u8> {
-    let row_bytes = w.to_u64() * bpp
+/// Fails with `ErrorKind.Io` when dimensions, stride, filtered buffer, or `IDAT` length exceed
+/// PNG's 31-bit bounds or overflow `u64`.
+pub fn encode_png_sub_fallback(w: u32, h: u32, pixels: [u8], bpp: u64, color_type: u8) -> Vec<u8> fails { Error } {
+    if w > PNG_FALLBACK_MAX_DIM || h > PNG_FALLBACK_MAX_DIM || bpp == 0u64 {
+        fail err(ErrorKind.Io, "PNG fallback dimensions or bpp out of range (${w}x${h}, bpp=$bpp)")
+    }
+    let wu = w.to_u64()
     let rows = h.to_u64()
-    let filtered: Vec<u8> = Vec.with_capacity(rows * (row_bytes + 1u64))
+    if wu > 0u64 && bpp > (PNG_FALLBACK_MAX_CHUNK - 1u64) / wu {
+        fail err(ErrorKind.Io, "PNG fallback scanline stride overflows (${w}x${h}, bpp=$bpp)")
+    }
+    let row_bytes = wu * bpp
+    let stride = row_bytes + 1u64
+    if rows > PNG_FALLBACK_MAX_CHUNK / stride {
+        fail err(ErrorKind.Io, "PNG fallback scanline buffer overflows (${w}x${h})")
+    }
+    let filtered: Vec<u8> = Vec.with_capacity(rows * stride)
     let pix_len = pixels.len()
     for y in 0..rows {
         let start = y * row_bytes
@@ -177,6 +192,9 @@ pub fn encode_png_sub_fallback(w: u32, h: u32, pixels: [u8], bpp: u64, color_typ
         }
     }
     let z = std.compress.deflate.deflate_zlib_level(filtered.view_of(), PNG_FALLBACK_DEFLATE_LEVEL)
+    if z.len() > PNG_FALLBACK_MAX_CHUNK {
+        fail err(ErrorKind.Io, "PNG fallback IDAT exceeds 31-bit chunk limit (${w}x${h})")
+    }
     let out: Vec<u8> = Vec.with_capacity(8u64 + 25u64 + 12u64 + z.len() + 12u64)
     out.push_bytes(b"\x89PNG\r\n\x1a\n")
     let ihdr: [u8; 13] = [0u8; 13]
@@ -204,7 +222,7 @@ priv fn glbe_append_png_rgba(mut out: std.bytes.Bytes, w: u32, h: u32, move pixe
         fail err(ErrorKind.Io, "glb: PNG dimensions exceed raster limit (${w}x${h})")
     }
     if !fits_pkg_image_png(w, h, 4u64) {
-        let encoded = encode_png_sub_fallback(w, h, pixels.view_of(), 4u64, 6u8)
+        let encoded = encode_png_sub_fallback(w, h, pixels.view_of(), 4u64, 6u8)?
         out.push_bytes(encoded.view_of())
         return
     }
