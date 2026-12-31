@@ -1,0 +1,165 @@
+/// s4_p1 — Editorial Print × title sequence. ERRATA, a magazine title set on paper.
+namespace bloodshot.s4_p1
+
+priv const PAPER: ui.Color = ui.Color.srgb(242u8, 234u8, 217u8, 1.0)
+priv const INK: ui.Color = ui.Color.srgb(22u8, 21u8, 15u8, 1.0)
+priv const RED: ui.Color = ui.Color.srgb(198u8, 57u8, 43u8, 1.0)
+
+priv fn grid() -> bloodshot.BeatGrid { bloodshot.BeatGrid.new(120.0) }
+
+@derive(Copy)
+pub struct Errata {
+    kicker: bloodshot.TypeBox
+    issue: bloodshot.TypeBox
+    masthead: bloodshot.TypeBox
+    sub: bloodshot.TypeBox
+    folio: bloodshot.TypeBox
+}
+
+priv fn rig() -> Errata needs { bloodshot.TextHost } {
+    Errata {
+        kicker: bloodshot.TypeBox.measure(12.0, ui.FACE_SEMIBOLD)
+        issue: bloodshot.TypeBox.measure(12.0, ui.FACE_SEMIBOLD)
+        masthead: bloodshot.TypeBox.measure(150.0, ui.FACE_BOLD)
+        sub: bloodshot.TypeBox.measure(25.0, ui.FACE_MEDIUM)
+        folio: bloodshot.TypeBox.measure(48.0, ui.FACE_BOLD)
+    }
+}
+
+priv fn rule(mut v: ui.View<bloodshot.PreviewMsg>, key: str, x: f32, y: f32, w: f32, h: f32, ink: ui.Color) {
+    let rect = ui.Rect.new(x, y, w, h)
+    let _ = bloodshot.draw_panel(mut v, key, rect, bloodshot.PanelSpec { fill: ink })
+}
+
+impl bloodshot.Painter for Errata {
+    fn draw(r: Errata, sample: bloodshot.Sample, mut stage: bloodshot.Stage, mut v: ui.View<bloodshot.PreviewMsg>) {
+        let t = sample.t_ns
+        let g = grid()
+        let root_st = v.style(ui.Style { bg: .Some(PAPER) })
+        v.stack("root", ui.Box { style: root_st, w: ui.Sizing.Fill, h: ui.Sizing.Fill }) { mut v =>
+            stage.set_cinema_grade(bloodshot.gpu.CinemaGrade.editorial_print().with_grain_frame(sample.frame, 0))
+
+            // Rules: hairline masthead rule and the footer rule.
+            rule(mut v, "toprule", 64.0, 72.0, 832.0, 1.5, INK)
+            rule(mut v, "botrule", 64.0, 392.0, 832.0, 1.5, INK)
+
+            // Kicker, top left.
+            stage.text(mut v, "kicker", bloodshot.TextRevealSpec {
+                text: "VOL. 01 — ENSAYO VISUAL"
+                align_x: bloodshot.AlignX.Left(64.0)
+                align_y: bloodshot.AlignY.Top(42.0)
+                type_box: r.kicker
+                ink: INK
+                reveal: bloodshot.TextReveal.InkSweep { at_ns: g.beat_ns(1), dur_ns: bloodshot.ms(480), hot: RED }
+                accent: bloodshot.RevealAccent.none()
+                t_ns: t
+            })
+
+            // Issue number, top right.
+            stage.text(mut v, "issue", bloodshot.TextRevealSpec {
+                text: "Nº 01"
+                align_x: bloodshot.AlignX.Right(896.0)
+                align_y: bloodshot.AlignY.Top(42.0)
+                type_box: r.issue
+                ink: INK
+                reveal: bloodshot.TextReveal.InkSweep { at_ns: g.beat_ns(2), dur_ns: bloodshot.ms(420), hot: RED }
+                accent: bloodshot.RevealAccent.none()
+                t_ns: t
+            })
+
+            // Masthead: letter-spacing snaps taut into one kerned run.
+            stage.text(mut v, "masthead", bloodshot.TextRevealSpec {
+                text: "ERRATA"
+                align_x: bloodshot.AlignX.Left(64.0)
+                align_y: bloodshot.AlignY.CapCenter(200.0)
+                type_box: r.masthead
+                ink: INK
+                reveal: bloodshot.TextReveal.KerningSnap { at_ns: g.beat_ns(4), dur_ns: bloodshot.ms(880), spread_em: 0.16, hot: RED }
+                accent: bloodshot.RevealAccent.none()
+                t_ns: t
+            })
+
+            // Red bar under the masthead: present from frame 0 (paper-coloured) so it fades and grows, never pops.
+            let grow = bloodshot.ramp(t, g.beat_ns(8), bloodshot.ms(480))
+            let warm = bloodshot.ramp(t, g.beat_ns(8), bloodshot.ms(120))
+            let bar_w = std.num.max<f32>(1.0, 400.0 * grow)
+            rule(mut v, "bar", 64.0, 288.0, bar_w, 10.0, bloodshot.mix_color(PAPER, RED, warm))
+
+            // Subtitle.
+            stage.text(mut v, "sub", bloodshot.TextRevealSpec {
+                text: "CINE HECHO EN CODIGO"
+                align_x: bloodshot.AlignX.Left(64.0)
+                align_y: bloodshot.AlignY.Top(326.0)
+                type_box: r.sub
+                ink: INK
+                reveal: bloodshot.TextReveal.LetterRise { at_ns: g.beat_ns(10), lag_ms: 14u64, sp: bloodshot.spring_snappy(), bg: PAPER }
+                accent: bloodshot.RevealAccent.none()
+                t_ns: t
+            })
+
+            // Folio, bottom right, rolls into place.
+            stage.text(mut v, "folio", bloodshot.TextRevealSpec {
+                text: "04"
+                align_x: bloodshot.AlignX.Right(896.0)
+                align_y: bloodshot.AlignY.Baseline(456.0)
+                type_box: r.folio
+                ink: INK
+                reveal: bloodshot.TextReveal.Odometer { at_ns: g.beat_ns(14), dur_ns: bloodshot.ms(600), stagger_ms: 50u64 }
+                accent: bloodshot.RevealAccent.none()
+                t_ns: t
+            })
+        }
+    }
+}
+
+priv fn build_scene() -> bloodshot.Scene<Errata> needs { std.sys.Fs, bloodshot.TextHost } fails { bloodshot.Error } {
+    let g = grid()
+    let seq = bloodshot.Seq.new()
+    let _ = seq.beat("Paper")
+    seq.seek(g.beat_ns(1))
+    let _ = seq.beat("Kicker")
+    seq.seek(g.beat_ns(4))
+    let _ = seq.beat("Masthead")
+    seq.seek(g.beat_ns(8))
+    let _ = seq.beat("Bar")
+    seq.seek(g.beat_ns(10))
+    let _ = seq.beat("Sub")
+    seq.seek(g.beat_ns(14))
+    let _ = seq.beat("Folio")
+    seq.seek(g.beat_ns(20))
+    let clips: Vec<bloodshot.AudioClip> = []
+    bloodshot.Scene<Errata> {
+        title: "ERRATA — Nº 01"
+        duration_ns: g.beat_ns(20)
+        tl: seq.compile_timeline()?
+        spec: bloodshot.CanvasSpec {
+            deep: true
+            shutter_samples: bloodshot.SubSamples(8u8)
+            ..bloodshot.CanvasSpec.hd1080p60()
+        }
+        rig: rig()
+        auto_glide: true
+        audio: clips
+    }
+}
+
+/// Run ERRATA with explicit film CLI arguments.
+pub fn run(args: Vec<str>) -> u8 needs {
+    std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Stdio, std.sys.Clock,
+    ui.WindowHost, bloodshot.Host, bloodshot.TextHost
+} {
+    let params = try { bloodshot.FilmParams.parse(args)? } catch { u => return cli.report(u) }
+    try {
+        params.apply_cli_overrides()?
+        let .Some(opts) = params.finish()? else { return 0u8 }
+        bloodshot.run_scene_cli(build_scene()?, opts)
+    } catch {
+        e => { std.sys.Stdio.eprintln("errata s4_p1: ${e.detail}"); 1u8 }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { bloodshot.FilmHost } {
+        run(std.os.args())
+    }
+}

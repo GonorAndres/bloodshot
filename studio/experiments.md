@@ -1,7 +1,8 @@
 # Experiments registry
 
-One row per **cell** (style × purpose). Id = `<style>-<purpose>` from
-[STYLES.md](STYLES.md) and [PURPOSES.md](PURPOSES.md). Status: `pending` (chosen, next up),
+One row per **cell** (style × purpose). Id = `s4-p1` (`<style>-<purpose>` from
+[STYLES.md](STYLES.md) and [PURPOSES.md](PURPOSES.md)). On disk the folder and Blood namespace
+use underscores (`src/examples/studies/s4_p1/`, `namespace bloodshot.s4_p1`). Status: `pending` (chosen, next up),
 `in-progress`, `done`, `rejected`, `proposed` (written by the loop, not yet accepted).
 
 Score: five lenses 0–5 (Reads, Moves, Costs, Reuses, Owns) from
@@ -9,14 +10,13 @@ Score: five lenses 0–5 (Reads, Moves, Costs, Reuses, Owns) from
 
 | id | cell | folder | status | score | date | lesson |
 |---|---|---|---|---|---|---|
-| s4-p1 | Editorial Print × Title sequence | `src/examples/studies/s4-p1/` | pending | — | — | — |
-| s1-p2 | Studio Neutral × Ident | `src/examples/studies/s1-p2/` | pending | — | — | — |
-| s11-p8 | Swiss Grid × Data graphic | `src/examples/studies/s11-p8/` | pending | — | — | — |
+| s4-p1 | Editorial Print × Title sequence | `src/examples/studies/s4_p1/` | in-progress | — | — | — |
+| s1-p2 | Studio Neutral × Ident | `src/examples/studies/s1_p2/` | pending | — | — | — |
+| s11-p8 | Swiss Grid × Data graphic | `src/examples/studies/s11_p8/` | pending | — | — | — |
 
 ## Notes per cell
 
-- **s4-p1** — prove that `editorial_print` + type-led cutting can carry a 15 s title without 3D.
-  Proof frame: the third beat, type locked on paper grain.
+- **s4-p1** — 10 s, 120 BPM. `ERRATA — Nº 01`: kicker InkSweep, issue InkSweep, masthead KerningSnap, red bar grow, LetterRise subtitle, Odometer folio. Proof frame: f590 (the hold). Silence by decision.
 - **s1-p2** — the control cell: how good does "calibrated" look at 5 s? Proof frame: the hold.
 - **s11-p8** — timing discipline: all cuts and numerals on the `BeatGrid`; no gradients.
 

@@ -47,9 +47,10 @@ A lane with a `2` gets one fix attempt, then it is archived with a lesson.
 
 ## Naming and placement
 
-- Studies live in `src/examples/studies/<cell>/main.blood` with `namespace bloodshot.<cell>`
+- Studies live in `src/examples/studies/<id>/main.blood` with `namespace bloodshot.<id>`
   (the `studies/` group is already accepted by the launcher; see AGENTS.md).
-- One folder per cell: `<style>-<purpose>` in kebab-case, e.g. `editorial-print-title`.
+- One folder per cell: `<style>_<purpose>` in snake_case, e.g. `s4_p1` — the same id the
+  registry uses. Hyphens are not legal in a Blood namespace; underscores are.
 - Directory name, registry id and `namespace` must match — no dates in the name, the date
   goes in [experiments.md](experiments.md).
 - Full films go to `src/examples/flagship/`.
