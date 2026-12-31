@@ -38,12 +38,12 @@ const bloodPkg = thorn.build({
   script: String.raw`
     set -e
     mkdir -p "$out/pkg"
-    for d in abi gpu ui audio color timeline noise math materials motion; do
+    for d in abi gpu ui audio color image timeline noise math materials motion text xml; do
       cp -a "pkg/$d" "$out/pkg/$d"
     done
     find "$out/pkg" -type d -name tests -prune -exec rm -rf {} +
     find "$out/pkg" -type f -name '*_tests.blood' -delete
-    rm -rf "$out/pkg/abi/export_tests" "$out/pkg/math/tex" \
+    rm -rf "$out/pkg/abi/export_tests" "$out/pkg/image/cabi" "$out/pkg/math/tex" \
       "$out/pkg/ui/android" "$out/pkg/ui/app" "$out/pkg/ui/desktop" "$out/pkg/ui/examples" \
       "$out/pkg/ui/inbox" "$out/pkg/ui/ios" "$out/pkg/ui/terminal" "$out/pkg/ui/web"
     for m in $(find "$out/pkg" -name package.blood | sort); do

@@ -280,47 +280,6 @@ test "bloodshot.gpu: canvas_read_rgba16 unpremultiplies translucent pixels in li
     }
 }
 
-test "bloodshot.io: paeth_u8x16 matches scalar paeth_sample across boundary and mixed triples" {
-    let vals: [u8; 16] = [
-        0u8, 1u8, 2u8, 31u8, 63u8, 64u8, 126u8, 127u8,
-        128u8, 129u8, 191u8, 192u8, 224u8, 253u8, 254u8, 255u8,
-    ]
-    let cv = std.simd.u8x16.from_array(vals)
-    for ai in 0u64..16u64 {
-        let a = vals[ai]
-        let av = std.simd.u8x16.splat(a)
-        for bi in 0u64..16u64 {
-            let b = vals[bi]
-            let bv = std.simd.u8x16.splat(b)
-            let got = std.simd.u8x16.to_array(paeth_u8x16(av, bv, cv))
-            for ci in 0u64..16u64 {
-                assert got[ci] == paeth_sample(a, b, vals[ci])
-            }
-        }
-    }
-    // Deterministic mixed triples covering ties, wraparound, and pa + pb > 255.
-    let state: u64 = 0x9E37_79B9_7F4A_7C15u64
-    for _step in 0u64..256u64 {
-        let aa: [u8; 16] = [0u8; 16]
-        let bb: [u8; 16] = [0u8; 16]
-        let cc: [u8; 16] = [0u8; 16]
-        for k in 0u64..16u64 {
-            state = state.wrapping_mul(6364136223846793005u64).wrapping_add(1442695040888963407u64)
-            aa[k] = ((state >> 24) & 0xFFu64).to_u8()
-            bb[k] = ((state >> 32) & 0xFFu64).to_u8()
-            cc[k] = ((state >> 40) & 0xFFu64).to_u8()
-        }
-        let got = std.simd.u8x16.to_array(paeth_u8x16(
-            std.simd.u8x16.from_array(aa),
-            std.simd.u8x16.from_array(bb),
-            std.simd.u8x16.from_array(cc),
-        ))
-        for k in 0u64..16u64 {
-            assert got[k] == paeth_sample(aa[k], bb[k], cc[k])
-        }
-    }
-}
-
 priv fn build_rgba16_pattern(w: u32, h: u32) -> Vec<u16> {
     let wu = w.to_u64()
     let hu = h.to_u64()

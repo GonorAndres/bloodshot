@@ -69,7 +69,7 @@ is_link_or_junction() {
   return 1
 }
 
-TOP_DIRS=(abi gpu ui audio color timeline noise math materials motion)
+TOP_DIRS=(abi gpu ui audio color image timeline noise math materials motion text xml)
 MEMBERS="$(grep -Eo '"pkg/[a-z0-9_/]+"' "$ROOT/workspace.blood" | tr -d '"')"
 has_packages() {
   local member header
@@ -92,7 +92,7 @@ stage_packages_from_src() {
     find "$dst_pkg/$d" -type d -name tests -prune -exec rm -rf {} +
     find "$dst_pkg/$d" -type f -name '*_tests.blood' -exec rm -f {} +
   done
-  rm -rf "$dst_pkg/abi/export_tests" "$dst_pkg/math/tex" \
+  rm -rf "$dst_pkg/abi/export_tests" "$dst_pkg/image/cabi" "$dst_pkg/math/tex" \
     "$dst_pkg/ui/android" "$dst_pkg/ui/app" "$dst_pkg/ui/desktop" "$dst_pkg/ui/examples" \
     "$dst_pkg/ui/inbox" "$dst_pkg/ui/ios" "$dst_pkg/ui/terminal" "$dst_pkg/ui/web"
   while IFS= read -r member; do

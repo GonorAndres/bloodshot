@@ -355,6 +355,7 @@ $PkgRequiredHeaders = @(
 )
 $PkgUnusedDirs = @(
     'abi\export_tests',
+    'image\cabi',
     'math\tex',
     'ui\android',
     'ui\app',

@@ -10,9 +10,12 @@ Package {
         Dep { name: "audio" }
         Dep { name: "audio.sfx" }
         Dep { name: "color" }
+        Dep { name: "image" }
         Dep { name: "timeline" }
         Dep { name: "materials" }
         Dep { name: "motion" }
+        Dep { name: "text.font" }
+        Dep { name: "xml" }
     ]
     ffi: .Some { value: Ffi {
         symbols: ["bloodshot_*"]

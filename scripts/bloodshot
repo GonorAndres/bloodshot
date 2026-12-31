@@ -430,7 +430,7 @@ Studio
   ./scripts/bloodshot review a.json --frames 25,90,125 --crop 640,320,400,300 --out detail.png  Full-size details
   ./scripts/bloodshot review a.json --compare b.json --changes --out changes.png --json  Sample edited ranges
   ./scripts/bloodshot movie <trim|join> [args...]  Trim or join MP4/MOV movies without re-encoding
-  ./scripts/bloodshot sync                        Sync the 16 upstream packages under pkg/ and .blood/std-store
+  ./scripts/bloodshot sync                        Sync the 19 upstream packages under pkg/ and .blood/std-store
 
 USAGE
     echo "Films"
